@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+ - `sulfate_kappa` (default `SULFATE_KAPPA`, 0.6) on `step_all`, `step_all_soa`,
+   `properties` and `kappa_hydration`: the sulfate hygroscopicity of the
+   kappa-table water uptake.
+ - `so4_coating_threshold` (default 1.0) on `step_all`, `step_all_soa` and
+   `dnum_all`: the number of sulfate monolayers an insoluble particle needs to
+   age into the soluble mode (`m7_coat`). Both defaults reproduce the previous
+   results bit for bit.
+
 ## [0.2.0] - 2026-11-24
 
 The first release on PyPI (`pip install m7-jax`).
