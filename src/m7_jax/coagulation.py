@@ -399,7 +399,7 @@ def dnum(sulfate, number, temperature, pressure, radius, density,
                   cancellation_free=cancellation_free)
 
 
-def _coat_soa(r4, r5, r6):
+def _coat_soa(r4, r5, r6, so4_coating_threshold=SO4_COATING_THRESHOLD):
     """Tuple-of-arrays implementation of ``m7_coat`` for insoluble modes ``(KI, AI, CI)``."""
     out = []
     for r_m, factor in ((r4, CMR2RAS[4]), (r5, CMR2RAS[5]), (r6, CMR2RAS[6])):
@@ -408,11 +408,11 @@ def _coat_soa(r4, r5, r6):
         fac = jax.lax.optimization_barrier(jnp.asarray(factor, dtype=r_m.dtype))
         ras = r_m * fac
         surface = 4.0 * PI * ras * ras
-        out.append(surface / CSURF_MOLEC * SO4_COATING_THRESHOLD)
+        out.append(surface / CSURF_MOLEC * so4_coating_threshold)
     return tuple(out)
 
 
-def _coat(radius):
+def _coat(radius, so4_coating_threshold=SO4_COATING_THRESHOLD):
     """Native ``m7_coat`` (mo_ham_m7.F90:3830-3891): sulfate molecules needed
     to coat the mean particle of the insoluble modes (KI, AI, CI; trailing
     indices 4, 5, 6 of ``radius``) with ``so4_coating_threshold`` monolayers.
@@ -421,12 +421,13 @@ def _coat(radius):
     radius = jnp.asarray(radius)
     ras = radius[..., 4:7] * jnp.asarray(CMR2RAS[4:7], dtype=radius.dtype)
     surface = 4.0 * PI * ras * ras
-    return surface / CSURF_MOLEC * SO4_COATING_THRESHOLD
+    return surface / CSURF_MOLEC * so4_coating_threshold
 
 
 def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
                   insoluble_sulfate3, nucleated_number, mass_delta18, mean_mass18,
-                  timestep, *, coagulation=True, cancellation_free=None, consistent_mean_mass=False):
+                  timestep, *, coagulation=True, cancellation_free=None, consistent_mean_mass=False,
+                  so4_coating_threshold=SO4_COATING_THRESHOLD):
     """Tuple-of-arrays implementation of full multi-species ``m7_dnum``.
 
     Returns ``(mass18, number7, delta18)``; under ``jit`` an unused ``delta18``
@@ -455,7 +456,7 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
     mass = list(mass18)
     number = list(number7)
     delta = list(mass_delta18)
-    crtcst0, crtcst1, crtcst2 = _coat_soa(radius7[4], radius7[5], radius7[6])
+    crtcst0, crtcst1, crtcst2 = _coat_soa(radius7[4], radius7[5], radius7[6], so4_coating_threshold)
 
     if coagulation:
         # --- Coagulation coefficients (m7_dnum, mo_ham_m7.F90:2628-2769): ----
@@ -724,7 +725,8 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
 
 def dnum_all(mass, number, temperature, pressure, radius, density,
              insoluble_sulfate, nucleated_number, mass_delta, mean_mass,
-             timestep, *, coagulation=True, cancellation_free=None):
+             timestep, *, coagulation=True, cancellation_free=None,
+             so4_coating_threshold=SO4_COATING_THRESHOLD):
     """Full multi-species ``m7_dnum``: ``m7_delcoa`` (both sections) then
     ``m7_concoag``/``m7_coat`` ageing. Inputs/outputs mirror the oracle's
     ``dnum`` operation; ``mean_mass`` is ``pttn`` (molecules/particle for SO4,
@@ -742,6 +744,11 @@ def dnum_all(mass, number, temperature, pressure, radius, density,
     ``cancellation_free`` (static ``None``/``True``/``False``) chooses between
     the native and the cancellation-free expression forms; ``None`` follows
     the working dtype (native in float64). See :func:`precision.cancellation_free`.
+
+    ``so4_coating_threshold`` is the number of monomolecular sulfate layers an
+    insoluble particle needs to age into the soluble mode (the native
+    ``so4_coating_threshold`` of ``mo_ham_m7ctl.F90``, default 1.0). It scales
+    the critical number of sulfate molecules ``m7_coat`` returns.
     """
     # The working dtype is JAX's promotion of every floating input, and each
     # input is cast to it, so the arithmetic, the outputs and the precision
@@ -776,6 +783,7 @@ def dnum_all(mass, number, temperature, pressure, radius, density,
         mass18, number7, temperature, pressure, radius7, density7,
         insoluble3, nucleated_number, delta18, mean18, timestep,
         coagulation=coagulation, cancellation_free=cancellation_free,
+        so4_coating_threshold=so4_coating_threshold,
     )
     return (
         jnp.stack(out_mass18, axis=-1),

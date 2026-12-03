@@ -179,7 +179,8 @@ def _pure_sulfate_dry_radius(sulfate, number):
     return ram*(volume/(4*PI/3))**(1/3)
 
 
-def properties(sulfate, number, temperature, humidity, table=None, *, water_scheme=1, pressure=101325., previous=None):
+def properties(sulfate, number, temperature, humidity, table=None, *, water_scheme=1, pressure=101325., previous=None,
+               sulfate_kappa=SULFATE_KAPPA):
     """Pure sulfate reduction of original averageproperties + kappa/equil chain.
 
     Registry SO4 molecular weight is used for kappa, native H2SO4 weight for
@@ -200,7 +201,7 @@ def properties(sulfate, number, temperature, humidity, table=None, *, water_sche
         dry = ram*(volume/(4*PI/3))**(1/3)
         active = dry > CMINRAD
         safe = jnp.where(active, dry, CMINRAD)
-        kap = SO4_MOLAR_MASS/AVOGADRO*SULFATE_KAPPA*(mean/SULFATE_DENSITY)/(volume+CEPSSEC)
+        kap = SO4_MOLAR_MASS/AVOGADRO*sulfate_kappa*(mean/SULFATE_DENSITY)/(volume+CEPSSEC)
         th_offset = _kappa_th_offset(t, rh, prepared)
         ik = _nearest_index_bounds(kap, prepared.n_k, prepared.k_lo, prepared.k_hi)
         ir = _nearest_index_bounds(jnp.log(_METER_PER_CM*safe), prepared.n_r, prepared.r_log_lo, prepared.r_log_hi)
@@ -308,7 +309,7 @@ def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
     return tuple(radii), tuple(densities)
 
 
-def _soluble_mode_sums(pttn18, mode):
+def _soluble_mode_sums(pttn18, mode, sulfate_kappa=SULFATE_KAPPA):
     """``m7_kappa``'s per-mode ``(dry mass, dry volume, kappa-weighted volume)``
     of one soluble mode's mean particle, summed in component order.
 
@@ -324,7 +325,7 @@ def _soluble_mode_sums(pttn18, mode):
         unitfac = SO4_MOLAR_MASS / AVOGADRO if species == 0 else 1.
         mass_j = jax.lax.optimization_barrier(unitfac * pttn18[jn])
         volume_j = mass_j / (CDCONV * SPECIES_DENSITY[species])
-        kvol_j = SPECIES_KAPPA[species] * volume_j
+        kvol_j = (sulfate_kappa if species == 0 else SPECIES_KAPPA[species]) * volume_j
         if dry_mass is None:
             dry_mass, dry_vol, kappa_vol = mass_j, volume_j, kvol_j
         else:
@@ -408,7 +409,8 @@ class KappaHydration(NamedTuple):
     water: object         # (...,4) kg/m3 air; soluble modes only
 
 
-def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offset, *, compute_water=True):
+def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offset, *, compute_water=True,
+                         sulfate_kappa=SULFATE_KAPPA):
     """Tuple-of-arrays implementation of ``m7_kappa`` for the four soluble modes.
 
     Returns ``(dry4, wet7, density7, water4)``; the insoluble entries of
@@ -418,7 +420,7 @@ def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offse
     dry_list, wet_list, density_list, water_list = [], [], [], []
     four_pi_over_3 = 4 * PI / 3
     for mode in range(4):
-        dry_mass, dry_vol, kappa_vol = _soluble_mode_sums(pttn18, mode)
+        dry_mass, dry_vol, kappa_vol = _soluble_mode_sums(pttn18, mode, sulfate_kappa)
         dry_m = _dry_radius(mode, dry_vol)
         kappa_m = _ad.div(kappa_vol, dry_vol + CEPSSEC)
         active_m = dry_m > CMINRAD
@@ -445,7 +447,8 @@ def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offse
     return tuple(dry_list), (*wet_list, *r_insol3), (*density_list, *d_insol3), tuple(water_list)
 
 
-def kappa_hydration(pttn, number, temperature, relative_humidity, table, *, previous=None):
+def kappa_hydration(pttn, number, temperature, relative_humidity, table, *, previous=None,
+                    sulfate_kappa=SULFATE_KAPPA):
     """Port of m7_kappa (mo_ham_m7.F90:920-1185): hygroscopic growth for ALL
     species of the four soluble modes (water_scheme=1 / native kappa lookup).
 
@@ -489,7 +492,8 @@ def kappa_hydration(pttn, number, temperature, relative_humidity, table, *, prev
     pttn18 = tuple(pttn[..., jn] for jn in range(18))
     number7 = tuple(number[..., m] for m in range(7))
     dry4, wet7, density7, water4 = _kappa_hydration_soa(
-        pttn18, number7, r_insol3, d_insol3, prepared, th_offset, compute_water=True
+        pttn18, number7, r_insol3, d_insol3, prepared, th_offset, compute_water=True,
+        sulfate_kappa=sulfate_kappa,
     )
     return KappaHydration(
         jnp.stack(dry4, axis=-1),

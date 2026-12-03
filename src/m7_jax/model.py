@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .constants import PI, AVOGADRO, SO4_MOLAR_MASS, H2SO4_MOLAR_MASS, SULFATE_DENSITY, CMR2RAM
+from .constants import PI, AVOGADRO, SO4_MOLAR_MASS, H2SO4_MOLAR_MASS, SULFATE_DENSITY, CMR2RAM, SULFATE_KAPPA
 from .properties import (
     properties, Properties, prepare_kappa_table, _kappa_th_offset, _average_pttn_soa,
     _insoluble_geometry_soa, _soluble_dry_radius_soa, _kappa_hydration_soa, _pure_sulfate_dry_radius,
@@ -20,7 +20,7 @@ from .condensation import (
     condensation_sink, produce_and_condense, _condensation_sink_soa, _produce_and_condense_soa,
 )
 from .nucleation import nucleate, nucleate_all, prepare_kazil_lovejoy_table
-from .coagulation import dnum, _dnum_all_soa
+from .coagulation import dnum, _dnum_all_soa, SO4_COATING_THRESHOLD
 from .redistribution import repartition, _repartition_all_soa
 
 
@@ -234,7 +234,7 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
                        production, cloud_fraction, forest_fraction, in_pbl, ion_pair_rate,
                        prepared_table, prepared_kl_table, *, coagulation, condensation,
                        nucleation_scheme, organic_scheme, cancellation_free,
-                       compute_valid, compute_water):
+                       compute_valid, compute_water, sulfate_kappa, so4_coating_threshold):
     dtype = mass18[0].dtype
     cell_shape = jnp.broadcast_shapes(mass18[0].shape, number7[0].shape, gas.shape)
     if compute_valid:
@@ -253,7 +253,8 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
     pttn1 = _average_pttn_soa(mass18, number7)
     r_insol1, d_insol1 = _insoluble_geometry_soa(pttn1, number7, zero_insol3, zero_insol3)
     _, wet1, density1, _ = _kappa_hydration_soa(
-        pttn1, number7, r_insol1, d_insol1, prepared_table, th_offset, compute_water=False
+        pttn1, number7, r_insol1, d_insol1, prepared_table, th_offset, compute_water=False,
+        sulfate_kappa=sulfate_kappa,
     )
 
     if condensation:
@@ -285,7 +286,7 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
             mass18, number7, t_arr, p_arr, wet1, density1, insoluble_sulfate3,
             new_number, delta18, pttn1, timestep,
             coagulation=coagulation, cancellation_free=cancellation_free,
-            consistent_mean_mass=True,
+            consistent_mean_mass=True, so4_coating_threshold=so4_coating_threshold,
         )
 
     if condensation or coagulation:
@@ -296,7 +297,7 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
     r_insol_final, d_insol_final = _insoluble_geometry_soa(pttn_final, number7, r_insol1, d_insol1)
     dry_final4, wet_final7, density_final7, water_final4 = _kappa_hydration_soa(
         pttn_final, number7, r_insol_final, d_insol_final, prepared_table, th_offset,
-        compute_water=compute_water,
+        compute_water=compute_water, sulfate_kappa=sulfate_kappa,
     )
 
     valid = None
@@ -316,7 +317,8 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
                  table=None, forest_fraction=0., in_pbl=False, *, coagulation=True, condensation=True,
                  nucleation_scheme=1, organic_scheme=0, ion_pair_rate=None, kazil_lovejoy_table=None,
                  cancellation_free=None, compute_valid=True, compute_water=True,
-                 chunk_size=None, remat_chunks=True):
+                 chunk_size=None, remat_chunks=True, sulfate_kappa=SULFATE_KAPPA,
+                 so4_coating_threshold=SO4_COATING_THRESHOLD):
     """Cell-minor tuple-of-arrays entry point for the 18-component HAM M7 step.
 
     Identical physics and numerical rounding to :func:`step_all`, without
@@ -328,6 +330,13 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
     The working dtype is JAX's promotion of every floating input, the lookup
     tables included, and every input is cast to it, as in :func:`step_all`.
     ``nucleation_scheme=2`` requires ``ion_pair_rate``.
+
+    ``sulfate_kappa`` (default ``SULFATE_KAPPA`` = 0.6) is the hygroscopicity
+    of the sulfate component in the kappa-table water uptake (``m7_kappa``);
+    ``so4_coating_threshold`` (default 1.0) is the number of monomolecular
+    sulfate layers an insoluble particle needs to age into the soluble mode
+    (``m7_coat``). Both are plain scalars; the defaults reproduce the native
+    values bit for bit.
     """
     if nucleation_scheme not in (0, 1, 2):
         raise ValueError('Supported M7 sulfur nucleation schemes are 0, 1 and 2')
@@ -380,6 +389,7 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
         nucleation_scheme=nucleation_scheme, organic_scheme=organic_scheme,
         cancellation_free=cancellation_free,
         compute_valid=compute_valid, compute_water=compute_water,
+        sulfate_kappa=sulfate_kappa, so4_coating_threshold=so4_coating_threshold,
     )
     aux = (temperature, pressure, humidity, timestep, production, cloud_fraction,
            forest_fraction, in_pbl, ion_pair_rate)
@@ -422,7 +432,8 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
 def step_all(state, temperature, pressure, humidity, timestep, production=0., cloud_fraction=0.,
              table=None, forest_fraction=0., in_pbl=False, *, coagulation=True, condensation=True,
              nucleation_scheme=1, organic_scheme=0, ion_pair_rate=None, kazil_lovejoy_table=None,
-             cancellation_free=None, chunk_size=None, remat_chunks=True):
+             cancellation_free=None, chunk_size=None, remat_chunks=True, sulfate_kappa=SULFATE_KAPPA,
+             so4_coating_threshold=SO4_COATING_THRESHOLD):
     """The complete native ``m7`` call on the 18-component HAM M7 state.
 
     Native order (mo_ham_m7.F90 ``m7``): mean properties and kappa hydration
@@ -480,6 +491,7 @@ def step_all(state, temperature, pressure, humidity, timestep, production=0., cl
         cancellation_free=cancellation_free,
         compute_valid=True, compute_water=True,
         chunk_size=chunk_size, remat_chunks=remat_chunks,
+        sulfate_kappa=sulfate_kappa, so4_coating_threshold=so4_coating_threshold,
     )
     return FullStepResult(
         FullState(
