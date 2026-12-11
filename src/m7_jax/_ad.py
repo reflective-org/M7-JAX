@@ -17,36 +17,88 @@ unmasked one is infinite, either way poisoning every input gradient. The
 helpers below return exactly the same forward value as the plain operation
 (bit for bit) and differentiate it without the overflowing intermediate.
 """
+import functools
+
 import jax
 import jax.numpy as jnp
 
 
-@jax.custom_jvp
-def div(x, y):
-    """``x / y``, differentiated as ``(dx - (x/y)*dy)/y`` (no ``y**2``)."""
+def hold_where(x, held):
+    """``x`` unchanged, with a zero derivative wherever ``held`` is true.
+
+    The intensive properties of a mode that holds next to nothing (mean
+    particle mass, radius, density) have derivatives of order ``1/reservoir``
+    that no consumer sees (each is weighted by the mode's mass or number) and
+    that overflow float32 a few operations later. The value is untouched.
+    """
+    return jnp.where(held, jax.lax.stop_gradient(x), x)
+
+
+def hold_below(x, threshold):
+    """``x`` unchanged, with a zero derivative where ``x <= threshold`` (or NaN)."""
+    return jnp.where(x > threshold, x, jax.lax.stop_gradient(x))
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _div(x, y, hold, keep_numerator):
     return x / y
 
 
-@div.defjvp
-def _div_jvp(primals, tangents):
+@_div.defjvp
+def _div_jvp(hold, keep_numerator, primals, tangents):
     x, y = primals
     dx, dy = tangents
     quotient = x / y
-    return quotient, jnp.broadcast_to((dx - quotient * dy) / y, quotient.shape)
+    if hold is None:
+        return quotient, jnp.broadcast_to((dx - quotient * dy) / y, quotient.shape)
+    # Below ``hold`` the denominator is an empty reservoir. The safe
+    # denominator keeps the discarded branch finite, so the transposed rule
+    # never forms ``0 * inf``.
+    live = y > hold
+    safe_y = jnp.where(live, y, 1.0)
+    safe_q = x / safe_y
+    tangent = jnp.where(live, (dx - safe_q * dy) / safe_y, 0.0)
+    if keep_numerator:
+        # The quotient is a per-particle mean that the caller multiplies back
+        # by the reservoir: its derivative with respect to the numerator is
+        # what carries the extensive quantity's own derivative, so only the
+        # denominator's part is held.
+        positive_y = jnp.where(y > 0, y, 1.0)
+        tangent = jnp.where(live, tangent, dx / positive_y)
+    return quotient, jnp.broadcast_to(tangent, quotient.shape)
 
 
-def cbrt_volume(x):
+def div(x, y, hold=None, keep_numerator=False):
+    """``x / y``, differentiated as ``(dx - (x/y)*dy)/y`` (no ``y**2``).
+
+    With ``hold`` (a static float, the denominator below which the reservoir
+    is empty) the derivative with respect to both arguments is exactly zero
+    for ``y <= hold``; the value is ``x / y`` either way. With
+    ``keep_numerator`` the derivative with respect to ``x`` stays ``dx / y``
+    below ``hold``: for a mean per particle (``mass / number``) that is
+    multiplied back by the number, the numerator's derivative is the
+    extensive quantity's own and is not an intensive property to hold.
+    """
+    return _div(x, y, hold, keep_numerator)
+
+
+def cbrt_volume(x, hold=None):
     """``x**(1/3)`` for a non-negative volume, with a zero derivative at 0.
 
     The value is ``x**(1/3)`` bit for bit: 0 at 0, NaN for a negative or NaN
     argument. Only the masked zero's derivative changes, from infinity to 0.
+    ``hold`` (a static float, same unit as ``x``) extends the zero derivative
+    to every ``x <= hold``: the radius of a particle smaller than ``hold`` is
+    a constant, because its derivative ``r/(3x)`` grows without bound as the
+    mode empties.
     """
-    positive = x > 0
-    root = jnp.where(positive, x, 1.0) ** (1 / 3)
-    return jnp.where(positive, root, jnp.where(x == 0, jnp.zeros_like(root), jnp.nan))
+    live = x > (0 if hold is None else hold)
+    root = jnp.where(live, x, 1.0) ** (1 / 3)
+    plain = jnp.where(x > 0, jnp.where(x > 0, x, 1.0) ** (1 / 3), jnp.where(x == 0, 0.0, jnp.nan))
+    return jnp.where(live, root, jax.lax.stop_gradient(plain))
 
 
-def sqrt(x):
+def sqrt(x, hold=None):
     """``sqrt(x)`` with a finite reverse-mode derivative at ``x = 0``.
 
     The forward value is ``jnp.sqrt(x)`` bit for bit: zero (of either sign)
@@ -56,7 +108,12 @@ def sqrt(x):
     decay's nucleating radicals without a source, or the coagulation jump
     distance of two empty modes, and their zero cotangent times that infinity
     is NaN. The double ``where`` gives the zero a zero derivative instead.
+    ``hold`` (a static float, same unit as ``x``) extends the zero derivative
+    to every ``x <= hold``; the value is ``jnp.sqrt(x)`` either way.
     """
+    if hold is not None:
+        live = x > hold
+        return jnp.where(live, jnp.sqrt(jnp.where(live, x, 1.0)), jax.lax.stop_gradient(jnp.sqrt(x)))
     zero = x == 0
     return jnp.where(zero, x, jnp.sqrt(jnp.where(zero, 1.0, x)))
 

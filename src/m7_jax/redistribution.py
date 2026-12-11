@@ -12,7 +12,7 @@ from . import _ad
 from .constants import (PI, AVOGADRO, H2SO4_MOLAR_MASS, SULFATE_DENSITY,
     MODE_RADIUS_BOUNDS, CMR2RAM, SIGMA_LOG, CMIN_AERNL, CMINRAD,
     COMPONENT_SPECIES, COMPONENT_MODE, SPECIES_DENSITY, FAC_UG, CDCONV,
-    ZFACSO4M, ZFACSO4V, EPS_DP)
+    ZFACSO4M, ZFACSO4V, EPS_DP, HOLD_AERNL, HOLD_VOLFRAC)
 
 A = (2.2352520354606837, 161.02823106855587, 1067.6894854603709, 18154.98125334356, 0.06568233791820745)
 B = (47.202581904688245, 976.0985517377767, 10260.932208618979, 45507.78933502673)
@@ -93,8 +93,8 @@ def repartition(sulfate, number, dry_radius):
         mode_volume = sulfate[..., mode]*H2SO4_MOLAR_MASS/AVOGADRO/SULFATE_DENSITY
         n, radius = number[..., mode], dry_radius[..., mode]
         active = (n > CMIN_AERNL) & (radius > CMINRAD) & (mode_volume > 0)
-        density = mode_mass/jnp.where(active, mode_volume, 1.)
-        particle_mass = mode_mass/jnp.where(active, n, 1.)
+        density = _ad.div(mode_mass, jnp.where(active, mode_volume, 1.), hold=HOLD_VOLFRAC)
+        particle_mass = _ad.div(mode_mass, jnp.where(active, n, 1.), hold=HOLD_AERNL)
         target_mass = (4*PI/3)*average_radius**3*density
         upper_mass = (4*PI/3)*upper**3*density
         active = active & (particle_mass > target_mass)
@@ -105,9 +105,10 @@ def repartition(sulfate, number, dry_radius):
         transfer = active & (mode_mass > 0) & (n > 0) & (transferred_n > 0)
         remaining_mass = jnp.maximum(stay_n*n*target_mass, 0.)
         transferred_mass = mode_mass-remaining_mass
-        stay_m = remaining_mass/jnp.where(transfer, mode_mass, 1.)
+        stay_m = _ad.div(remaining_mass, jnp.where(transfer, mode_mass, 1.), hold=HOLD_VOLFRAC)
         adjust = transferred_mass/jnp.where(transfer, transferred_n, 1.) < upper_mass
-        stay_n = jnp.where(adjust, 1-(transferred_mass/jnp.where(transfer, upper_mass, 1.))/jnp.where(transfer, n, 1.), stay_n)
+        stay_n = jnp.where(adjust, 1-_ad.div(transferred_mass/jnp.where(transfer, upper_mass, 1.), jnp.where(transfer, n, 1.),
+                                              hold=HOLD_AERNL), stay_n)
         fractions_n = fractions_n.at[..., mode].set(jnp.where(transfer, stay_n, 1.))
         fractions_m = fractions_m.at[..., mode].set(jnp.where(transfer, stay_m, 1.))
     new_number = number[..., :4]*fractions_n
@@ -167,8 +168,8 @@ def _repartition_all_soa(mass18, number7, dry_radius4):
         average_radius = jnp.exp((jnp.log(lower_d) + jnp.log(upper_d)) / 2) * CMR2RAM[mode]
         n, radius = number7[mode], dry_radius4[mode]
         active = (n > CMIN_AERNL) & (radius > CMINRAD) & (total_volume > 0)
-        density = _ad.div(total_mass, jnp.where(active, total_volume, 1.))
-        particle_mass = _ad.div(total_mass, jnp.where(active, n, 1.))
+        density = _ad.div(total_mass, jnp.where(active, total_volume, 1.), hold=HOLD_VOLFRAC)
+        particle_mass = _ad.div(total_mass, jnp.where(active, n, 1.), hold=HOLD_AERNL)
         target_mass = (4 * PI / 3) * average_radius**3 * density
         upper_mass = (4 * PI / 3) * upper**3 * density
         active = active & (particle_mass > target_mass)
@@ -179,12 +180,12 @@ def _repartition_all_soa(mass18, number7, dry_radius4):
         transfer = active & (total_mass > 0) & (n > 0) & (transferred_n > 0)
         remaining_mass = jnp.maximum(stay_n * n * target_mass, 0.)
         transferred_mass = total_mass - remaining_mass
-        stay_m = _ad.div(remaining_mass, jnp.where(transfer, total_mass, 1.))
+        stay_m = _ad.div(remaining_mass, jnp.where(transfer, total_mass, 1.), hold=HOLD_VOLFRAC)
         adjust = _ad.div(transferred_mass, jnp.where(transfer, transferred_n, 1.)) < upper_mass
         stay_n = jnp.where(
             adjust,
             1 - _ad.div(_ad.div(transferred_mass, jnp.where(transfer, upper_mass, 1.)),
-                        jnp.where(transfer, n, 1.)),
+                        jnp.where(transfer, n, 1.), hold=HOLD_AERNL),
             stay_n,
         )
         fn_m = jnp.where(transfer, stay_n, 1.)

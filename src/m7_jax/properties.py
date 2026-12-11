@@ -15,7 +15,7 @@ from scipy.io import netcdf_file
 
 from .constants import (PI, AVOGADRO, SO4_MOLAR_MASS, H2SO4_MOLAR_MASS,
     SULFATE_DENSITY, SULFATE_KAPPA, CMIN_AERNL, CMIN_AERML, CMINVOL, CMINRAD,
-    CRITICAL_MOLECULES, RAM2CMR, CMR2RAM, WVB, GMB,
+    CRITICAL_MOLECULES, RAM2CMR, CMR2RAM, WVB, GMB, HOLD_MEAN_AERNL, HOLD_RADIUS, HOLD_VOL, HOLD_VOLFRAC,
     COMPONENT_SPECIES, COMPONENT_MODE, SPECIES_DENSITY, SPECIES_KAPPA,
     FAC_UG, FAC_MOLEC, CDCONV, CEPSSEC)
 
@@ -133,7 +133,8 @@ def average_sulfate(sulfate, number):
     number = jnp.asarray(number, dtype=sulfate.dtype)[..., :4]
     active = (number > CMIN_AERNL) & (sulfate > CMIN_AERML)
     fallback = jnp.array((CRITICAL_MOLECULES, 0., 0., 0.), dtype=sulfate.dtype)
-    return jnp.maximum(jnp.where(active, sulfate/jnp.where(active, number, 1.), fallback), 0.)
+    mean = _ad.div(sulfate, jnp.where(active, number, 1.), hold=HOLD_MEAN_AERNL)
+    return jnp.maximum(jnp.where(active, mean, fallback), 0.)
 
 
 def _pad(values):
@@ -176,7 +177,7 @@ def _pure_sulfate_dry_radius(sulfate, number):
     ram = jnp.asarray(RAM2CMR[:4], dtype=mean.dtype)
     dry_mass = SO4_MOLAR_MASS/AVOGADRO*mean
     volume = dry_mass/SULFATE_DENSITY
-    return ram*(volume/(4*PI/3))**(1/3)
+    return ram*_ad.cbrt_volume(volume/(4*PI/3), hold=(HOLD_RADIUS/ram)**3)
 
 
 def properties(sulfate, number, temperature, humidity, table=None, *, water_scheme=1, pressure=101325., previous=None,
@@ -198,7 +199,7 @@ def properties(sulfate, number, temperature, humidity, table=None, *, water_sche
         prepared = prepare_kappa_table(table, dtype=dtype)
         dry_mass = SO4_MOLAR_MASS/AVOGADRO*mean
         volume = dry_mass/SULFATE_DENSITY
-        dry = ram*(volume/(4*PI/3))**(1/3)
+        dry = ram*_ad.cbrt_volume(volume/(4*PI/3), hold=(HOLD_RADIUS/ram)**3)
         active = dry > CMINRAD
         safe = jnp.where(active, dry, CMINRAD)
         kap = SO4_MOLAR_MASS/AVOGADRO*sulfate_kappa*(mean/SULFATE_DENSITY)/(volume+CEPSSEC)
@@ -282,10 +283,28 @@ def _average_pttn_soa(mass18, number7, *, soluble_only=False):
         m_j = mass18[jn]
         active = (n_m > CMIN_AERNL) & (m_j > CMIN_AERML)
         safe_number = jnp.where(active, n_m, 1.)
-        value = _ad.div(unitfac * m_j, safe_number)
+        # The mean particle of a mode with fewer than HOLD_MEAN_AERNL particles is
+        # a constant in the derivative (the value is unchanged): its
+        # derivative is 1/number times a tangent of the mass, which overflows
+        # float32 just above the existence gate. Above HOLD_MEAN_AERNL the mean is
+        # differentiated exactly, so that number * mean keeps the identity as
+        # its derivative with respect to the mass.
+        value = _ad.div(unitfac * m_j, safe_number, hold=HOLD_MEAN_AERNL)
         fallback = CRITICAL_MOLECULES if jn == 0 else 0.
         pttn.append(jnp.maximum(jnp.where(active, value, fallback), 0.))
     return tuple(pttn)
+
+
+def _empty_mode(number, particle_volume):
+    """True where the mode's particles fill less than ``HOLD_VOLFRAC`` of the air.
+
+    ``number`` [cm-3] times the mean particle volume [cm3]. A mode this empty
+    has radius and density that no consumer reads (each is weighted by the
+    mode's number), while their derivatives with respect to its mass and
+    number grow like 1 over the mode's volume: they are constants in the
+    derivative, never in the value.
+    """
+    return number * particle_volume <= HOLD_VOLFRAC
 
 
 def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
@@ -302,10 +321,11 @@ def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
             volume_sum = volume_sum + pttn18[jn] / den
         active = (number7[mode] > CMIN_AERNL) & (volume_sum > CMINVOL)
         safe_volume = jnp.where(active, volume_sum, 1.)
-        new_density = _ad.div(mass_sum, safe_volume)
-        new_radius = RAM2CMR[mode] * _ad.cbrt_volume(safe_volume / (4 * PI / 3))
-        radii.append(jnp.where(active, new_radius, prev_r_insol3[idx]))
-        densities.append(jnp.where(active, new_density, prev_d_insol3[idx]))
+        new_density = _ad.div(mass_sum, safe_volume, hold=HOLD_VOL)
+        new_radius = RAM2CMR[mode] * _ad.cbrt_volume(safe_volume / (4 * PI / 3), hold=HOLD_VOL / (4 * PI / 3))
+        empty = _empty_mode(number7[mode], volume_sum)
+        radii.append(jnp.where(active, _ad.hold_where(new_radius, empty), prev_r_insol3[idx]))
+        densities.append(jnp.where(active, _ad.hold_where(new_density, empty), prev_d_insol3[idx]))
     return tuple(radii), tuple(densities)
 
 
@@ -333,8 +353,12 @@ def _soluble_mode_sums(pttn18, mode, sulfate_kappa=SULFATE_KAPPA):
     return dry_mass, dry_vol, kappa_vol
 
 
-def _dry_radius(mode, dry_vol):
-    return RAM2CMR[mode] * _ad.cbrt_volume(dry_vol / (4 * PI / 3))
+def _dry_radius(mode, dry_vol, number):
+    # A dry count-median radius at or below HOLD_RADIUS, or of a mode that
+    # fills less than HOLD_VOLFRAC of the air, is a constant in the derivative.
+    hold_x = (HOLD_RADIUS / RAM2CMR[mode])**3
+    radius = RAM2CMR[mode] * _ad.cbrt_volume(dry_vol / (4 * PI / 3), hold=hold_x)
+    return _ad.hold_where(radius, _empty_mode(number, dry_vol))
 
 
 def _soluble_dry_radius_soa(mass18, number7):
@@ -344,7 +368,7 @@ def _soluble_dry_radius_soa(mass18, number7):
     without the growth-factor lookup and wet/insoluble geometry it does not need.
     """
     pttn = _average_pttn_soa(mass18, number7, soluble_only=True)
-    return tuple(_dry_radius(mode, _soluble_mode_sums(pttn, mode)[1]) for mode in range(4))
+    return tuple(_dry_radius(mode, _soluble_mode_sums(pttn, mode)[1], number7[mode]) for mode in range(4))
 
 
 def average_properties(mass, number, *, previous=None):
@@ -421,7 +445,8 @@ def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offse
     four_pi_over_3 = 4 * PI / 3
     for mode in range(4):
         dry_mass, dry_vol, kappa_vol = _soluble_mode_sums(pttn18, mode, sulfate_kappa)
-        dry_m = _dry_radius(mode, dry_vol)
+        dry_m = _dry_radius(mode, dry_vol, number7[mode])
+        empty_m = _empty_mode(number7[mode], dry_vol)
         kappa_m = _ad.div(kappa_vol, dry_vol + CEPSSEC)
         active_m = dry_m > CMINRAD
         safe_m = jnp.where(active_m, dry_m, CMINRAD)
@@ -436,10 +461,10 @@ def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offse
         dry_pvol = four_pi_over_3 * (cmr_m * safe_m) ** 3
         wet_pvol = four_pi_over_3 * (cmr_m * wet_m) ** 3
         water_mass = wet_pvol - dry_pvol
-        dens_m = _ad.div(dry_mass + water_mass, wet_pvol)
+        dens_m = _ad.hold_where(_ad.div(dry_mass + water_mass, wet_pvol, hold=HOLD_VOL), empty_m)
 
         dry_list.append(dry_m)
-        wet_list.append(jnp.where(active_m, wet_m, dry_m))
+        wet_list.append(jnp.where(active_m, _ad.hold_where(wet_m, empty_m), dry_m))
         density_list.append(jnp.where(active_m, dens_m, 1.))
         if compute_water:
             water_list.append(jnp.where(active_m, 1e3 * number7[mode] * water_mass, 0.))

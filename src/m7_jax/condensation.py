@@ -14,7 +14,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 from m7_jax import _ad, precision
-from m7_jax.constants import ACCOMMODATION, H2SO4_MOLAR_MASS, PI, RERG
+from m7_jax.constants import HOLD_RADIUS, ACCOMMODATION, H2SO4_MOLAR_MASS, PI, RERG
 
 
 class CondensationSink(NamedTuple):
@@ -43,13 +43,13 @@ def _condensation_sink_soa(number7, radius7, temperature_k, pressure_pa):
     modal = []
     for m in range(7):
         r_m = radius7[m]
-        safe_r = jnp.where(r_m > 0., r_m, 1.)
-        transition_distance = (((safe_r + mean_path)**3
-                                - (safe_r**2 + mean_path_sq)**1.5)
-                               / (3. * safe_r * mean_path) - safe_r)
-        mod_m = (four_pi_diff * safe_r) / (
-            four_diff / (velocity * safe_r * ACCOMMODATION[m])
-            + safe_r / (safe_r + transition_distance))
+        # A radius at or below HOLD_RADIUS is a constant in the derivative.
+        safe_r = _ad.hold_below(jnp.where(r_m > 0., r_m, 1.), HOLD_RADIUS)
+        transition_distance = (_ad.div((safe_r + mean_path)**3 - (safe_r**2 + mean_path_sq)**1.5,
+                                       3. * safe_r * mean_path) - safe_r)
+        mod_m = _ad.div(four_pi_diff * safe_r,
+            _ad.div(four_diff, velocity * safe_r * ACCOMMODATION[m])
+            + _ad.div(safe_r, safe_r + transition_distance, hold=HOLD_RADIUS))
         modal.append(jnp.where(r_m > 0., mod_m * number7[m], 0.))
     total = modal[0]
     for m in range(1, 7):
