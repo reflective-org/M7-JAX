@@ -26,6 +26,21 @@ SIGMA_LOG = tuple(math.log(x) for x in SIGMA)
 CMR2RAM = tuple(math.exp(1.5*math.log(x)**2) for x in SIGMA)
 RAM2CMR = tuple(1/x for x in CMR2RAM)
 MODE_RADIUS_BOUNDS = (.0005e-4, .005e-4, .05e-4, .5e-4)  # cm
+
+# Derivative holds. Below these an intensive property of a mode (mean particle
+# mass, radius, density) is a constant in the derivative, never in the value:
+# its derivative grows like 1/reservoir and overflows float32 downstream, while
+# every consumer weights it by the mode's own mass or number.
+HOLD_AERNL = 1e-9  # cm-3 (1 particle per 1000 m3, 10x CMIN_AERNL): a mode this empty has no particle to have a mean
+HOLD_RADIUS = MODE_RADIUS_BOUNDS[0]  # cm: radii at or below the lowest mode bound (0.5 nm) are constants
+HOLD_MOLEC = 1.0  # molecules per particle: a mean particle lighter than one molecule is a constant
+HOLD_FRACTION = 1e-6  # -: a partition fraction summing to less than a millionth is a constant
+HOLD_RATE = 1e-12  # s-1: an inter-modal loss rate with a timescale beyond 3e4 years is a constant
+HOLD_MEAN_AERNL = 1e-6  # cm-3 (1 particle per m3): per-particle means (mass/number) of a mode this empty; the tangent of the
+# mass in native units reaches 1e31, so 1/number must stay below 1e7 for the quotient's derivative to fit in float32
+HOLD_LOSS_RATE = HOLD_AERNL / 1e3  # cm-3 s-1: below one empty-mode particle count per 1000 s
+HOLD_VOL = 4.0 / 3.0 * PI * MODE_RADIUS_BOUNDS[0]**3  # cm3: mean particle smaller than the lowest mode bound (0.5 nm)
+HOLD_VOLFRAC = HOLD_AERNL * HOLD_VOL  # cm3 cm-3 (and ~g cm-3): HOLD_AERNL particles of HOLD_VOL
 CRITICAL_MOLECULES = MODE_RADIUS_BOUNDS[0]**3*PI*AVOGADRO*SULFATE_DENSITY/H2SO4_MOLAR_MASS/.75
 COAG_MODE_PAIRS = ((0,0),(0,1),(0,2),(0,3),(0,4),(0,5),(0,6),
                    (1,1),(1,2),(1,3),(1,4),(1,5),(1,6),(2,2),(2,4),(4,4))

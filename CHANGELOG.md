@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    age into the soluble mode (`m7_coat`). Both defaults reproduce the previous
    results bit for bit.
 
+### Changed
+ - Forward and reverse derivatives are finite, in float32, in near-empty modes.
+   The per-particle quotients, mean radii and densities, condensation-sink and
+   coagulation-kernel geometry now differentiate as a constant below a named
+   physical `HOLD_*` threshold (`constants.py`) and exactly above it, via
+   `_ad.div(..., hold=)`, `_ad.cbrt_volume(..., hold=)`, `_ad.sqrt(..., hold=)`,
+   `_ad.hold_where` and `_ad.hold_below`. Values are bit for bit unchanged.
+
 ## [0.2.0] - 2026-11-24
 
 The first release on PyPI (`pip install m7-jax`).

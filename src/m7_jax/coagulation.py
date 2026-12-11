@@ -27,7 +27,8 @@ import jax.numpy as jnp
 
 from . import _ad, precision
 from .constants import (BK, CMIN_AERNL, CMINRAD, CMINRHO, COAG_MODE_PAIRS, PI,
-    SIGMA, ZMIN_COAG, EPS_DP)
+    SIGMA, ZMIN_COAG, EPS_DP, HOLD_RADIUS, HOLD_AERNL, HOLD_MOLEC, HOLD_FRACTION, HOLD_RATE,
+    HOLD_LOSS_RATE)
 
 # TODO(lead): move to constants.py's registry once it grows a multi-species
 # section. These are native mo_ham_m7ctl.F90 values not yet exposed there:
@@ -60,6 +61,19 @@ _NS, _KS, _AS, _CS, _KI, _AI, _CI = 0, 1, 2, 3, 4, 5, 6
 _SECTION4_MASK = (0., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0., 0., 1., 1., 1., 1.)
 
 
+def _sqrt_cube(u):
+    """``sqrt(u**3)``, differentiated as ``u*sqrt(u)``.
+
+    The value is the native expression bit for bit. Its derivative through
+    ``sqrt`` is ``3u**2/(2*sqrt(u**3))``: for the squared distances of a
+    particle smaller than its mean free path (``u`` ~ 1e-10 cm2) the
+    intermediate ``1/(2*sqrt(u**3))`` is 1e14 and, times the cotangent the
+    kernel carries, overflows float32 before the ``3u**2`` that cancels it is
+    applied. ``u*sqrt(u)`` has the same derivative with no such intermediate.
+    """
+    return _ad.with_gradient_of(lambda x: jnp.sqrt(x**3), lambda x: x * jnp.sqrt(x))(u)
+
+
 def _coaset_soa(number7, temperature, pressure, radius7, density7):
     """Tuple-of-arrays implementation of ``m7_coaset`` returning 16 collision kernels [cm³/s]."""
     dtype = number7[0].dtype
@@ -79,7 +93,7 @@ def _coaset_soa(number7, temperature, pressure, radius7, density7):
     jump_sq = []
     for m in range(7):
         act_m = (number7[m] > CMIN_AERNL) & (radius7[m] > CMINRAD) & (density7[m] > CMINRHO)
-        r_m = jnp.where(act_m, radius7[m], 1.0)
+        r_m = _ad.hold_below(jnp.where(act_m, radius7[m], 1.0), HOLD_RADIUS)
         rho_m = jnp.where(act_m, density7[m], 1.0)
         vol_m = four_pi_over_3 * r_m**3
         vsq_m = _ad.div(vel_num, vol_m * rho_m)
@@ -87,7 +101,7 @@ def _coaset_soa(number7, temperature, pressure, radius7, density7):
         diff_m = thermal * (1.0 + kn_m * 2.492 + kn_m * 0.84 * jnp.exp(-0.43 / kn_m)) / r_m
         dist_m = (8.0 / PI) * diff_m / jnp.sqrt(vsq_m)
         diam_m = 2.0 * r_m
-        jump_m = (((diam_m + dist_m)**3 - jnp.sqrt((diam_m * diam_m + dist_m * dist_m)**3))
+        jump_m = (((diam_m + dist_m)**3 - _sqrt_cube(diam_m * diam_m + dist_m * dist_m))
                   / (6.0 * r_m * dist_m) - diam_m) * sqrt2
         act.append(act_m)
         r.append(r_m)
@@ -289,8 +303,8 @@ def _split_loss(total, a, b, inter, total_loss):
     inter_rate = total * b
     rate = intra_rate + inter_rate
     safe_rate = jnp.where(rate != 0, rate, 1.0)
-    intra_loss = jnp.where(inter, _ad.div(total_loss * intra_rate, safe_rate), total_loss)
-    inter_loss = jnp.where(inter, _ad.div(total_loss * inter_rate, safe_rate), 0.0)
+    intra_loss = jnp.where(inter, _ad.div(total_loss * intra_rate, safe_rate, hold=HOLD_LOSS_RATE), total_loss)
+    inter_loss = jnp.where(inter, _ad.div(total_loss * inter_rate, safe_rate, hold=HOLD_LOSS_RATE), 0.0)
     return intra_loss, inter_loss
 
 
@@ -338,7 +352,7 @@ def delcoa(sulfate, number, sulfate_delta, nucleated_number, a, b, fraction1, fr
         mass = sulfate[..., mode] + (sulfate_delta[..., 0] if mode == 0 else 0.0)
         sufficient = total > CMIN_AERNL
         active = sufficient & ((a[..., mode] >= ZMIN_COAG) | (b[..., mode] >= ZMIN_COAG))
-        average = mass / jnp.where(sufficient, total, 1.0)
+        average = _ad.div(mass, jnp.where(sufficient, total, 1.0), hold=HOLD_AERNL)
         new, intra, inter = _decay(total, number[..., mode], a[..., mode], b[..., mode], formed, timestep,
                                    robust=robust)
         updated_mass = jnp.where(active, (new + intra) * average, mass if mode == 0 else sulfate[..., mode])
@@ -393,8 +407,8 @@ def dnum(sulfate, number, temperature, pressure, radius, density,
         for index in range(2, 6):
             b2 = b2 + fraction2[..., index]
         b = b.at[..., 0].set(b1).at[..., 1].set(b2)
-        fraction1 = fraction1 / jnp.where(b1 > 0, b1, 1.0)[..., None]
-        fraction2 = fraction2 / jnp.where(b2 > 0, b2, 1.0)[..., None]
+        fraction1 = _ad.div(fraction1, jnp.where(b1 > 0, b1, 1.0)[..., None], hold=HOLD_RATE)
+        fraction2 = _ad.div(fraction2, jnp.where(b2 > 0, b2, 1.0)[..., None], hold=HOLD_RATE)
     return delcoa(sulfate, number, sulfate_delta, nucleated_number, a, b, fraction1, fraction2, timestep,
                   cancellation_free=cancellation_free)
 
@@ -490,13 +504,13 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         safe_b1 = jnp.where(b1 > 0, b1, 1.0)
         safe_b2 = jnp.where(b2 > 0, b2, 1.0)
         safe_b5 = jnp.where(b5 > 0, b5, 1.0)
-        pbf1 = [_ad.div(x, safe_b1) for x in f1]
-        pbf2_1 = _ad.div(f2_1, safe_b2)
-        pbf2_2 = _ad.div(f2_2, safe_b2)
-        pbf2_4 = _ad.div(f2_4, safe_b2)
-        pbf2_5 = _ad.div(f2_5, safe_b2)
-        pbf5_1 = _ad.div(f5_1, safe_b5)
-        pbf5_2 = _ad.div(f5_2, safe_b5)
+        pbf1 = [_ad.div(x, safe_b1, hold=HOLD_RATE) for x in f1]
+        pbf2_1 = _ad.div(f2_1, safe_b2, hold=HOLD_RATE)
+        pbf2_2 = _ad.div(f2_2, safe_b2, hold=HOLD_RATE)
+        pbf2_4 = _ad.div(f2_4, safe_b2, hold=HOLD_RATE)
+        pbf2_5 = _ad.div(f2_5, safe_b2, hold=HOLD_RATE)
+        pbf5_1 = _ad.div(f5_1, safe_b5, hold=HOLD_RATE)
+        pbf5_2 = _ad.div(f5_2, safe_b5, hold=HOLD_RATE)
 
         # --- Section 1: insoluble Aitken mode KI (m7_delcoa:4072-4190). -----
         # Dust-only insoluble modes (AI, CI) do nothing here; only KI
@@ -522,7 +536,7 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         za4sum0 = mass[0] + delta[ISO4NS]
         suff0 = zansum0 > CMIN_AERNL
         gate0 = suff0 & ((a0 >= ZMIN_COAG) | (b1 >= ZMIN_COAG))
-        avg0 = _ad.div(za4sum0, jnp.where(suff0, zansum0, 1.0))
+        avg0 = _ad.div(za4sum0, jnp.where(suff0, zansum0, 1.0), hold=HOLD_AERNL)
         new0, intra0, inter0 = _decay(
             zansum0, number[0], a0, b1, nucleated_number, timestep, robust=robust
         )
@@ -535,7 +549,7 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         za4sum1 = mass[1]
         suff1 = zansum1 > CMIN_AERNL
         gate1 = suff1 & ((a1 >= ZMIN_COAG) | (b2 >= ZMIN_COAG))
-        avg1 = _ad.div(za4sum1, jnp.where(suff1, zansum1, 1.0))
+        avg1 = _ad.div(za4sum1, jnp.where(suff1, zansum1, 1.0), hold=HOLD_AERNL)
         new1, intra1, inter1 = _decay_no_source(zansum1, a1, b2, timestep, robust=robust)
         za4av1 = jnp.where(suff1, avg1, 0.0)
         zaernt1 = jnp.where(gate1, new1, zansum1)
@@ -546,7 +560,7 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         za4sum2 = mass[2]
         suff2 = zansum2 > CMIN_AERNL
         gate2 = suff2 & (a2 >= ZMIN_COAG)
-        avg2 = _ad.div(za4sum2, jnp.where(suff2, zansum2, 1.0))
+        avg2 = _ad.div(za4sum2, jnp.where(suff2, zansum2, 1.0), hold=HOLD_AERNL)
         new2, intra2 = _decay_intra_only(zansum2, a2, timestep, robust=robust)
         za4av2 = jnp.where(suff2, avg2, 0.0)
         zaernt2 = jnp.where(gate2, new2, zansum2)
@@ -566,24 +580,24 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         safe_zaerni = jnp.where(zaerni > eps, zaerni, 1.0)
         has_sulfate = za4av0 > 0.0
         safe_za4av0 = jnp.where(za4av0 != 0.0, za4av0, 1.0)
-        amloss5 = _ad.div(number[_KI], safe_zaerni) * zanytnm * crtcst0
-        amloss6 = _ad.div(number[_AI], safe_zaerni) * zanytnm * crtcst1
-        amloss7 = _ad.div(number[_CI], safe_zaerni) * zanytnm * crtcst2
-        anloss5 = jnp.where(has_sulfate, _ad.div(amloss5, safe_za4av0), 0.0)
-        anloss6 = jnp.where(has_sulfate, _ad.div(amloss6, safe_za4av0), 0.0)
-        anloss7 = jnp.where(has_sulfate, _ad.div(amloss7, safe_za4av0), 0.0)
+        amloss5 = _ad.div(number[_KI], safe_zaerni, hold=HOLD_AERNL) * zanytnm * crtcst0
+        amloss6 = _ad.div(number[_AI], safe_zaerni, hold=HOLD_AERNL) * zanytnm * crtcst1
+        amloss7 = _ad.div(number[_CI], safe_zaerni, hold=HOLD_AERNL) * zanytnm * crtcst2
+        anloss5 = jnp.where(has_sulfate, _ad.div(amloss5, safe_za4av0, hold=HOLD_MOLEC), 0.0)
+        anloss6 = jnp.where(has_sulfate, _ad.div(amloss6, safe_za4av0, hold=HOLD_MOLEC), 0.0)
+        anloss7 = jnp.where(has_sulfate, _ad.div(amloss7, safe_za4av0, hold=HOLD_MOLEC), 0.0)
         ztloss = jnp.minimum(anloss5 + anloss6 + anloss7, zansq0 * 0.95)
         denom_mix = zanli0 + ztloss
         safe_denom_mix = jnp.where(denom_mix != 0.0, denom_mix, 1.0)
-        zbfofac = jnp.where(mix_gate, _ad.div(zanli0, safe_denom_mix), 1.0)
-        zbfnfac = jnp.where(mix_gate, _ad.div(ztloss, safe_denom_mix), 0.0)
+        zbfofac = jnp.where(mix_gate, _ad.div(zanli0, safe_denom_mix, hold=HOLD_LOSS_RATE), 1.0)
+        zbfnfac = jnp.where(mix_gate, _ad.div(ztloss, safe_denom_mix, hold=HOLD_LOSS_RATE), 0.0)
         p1_s = [
             pbf1[0] * zbfofac,
             pbf1[1] * zbfofac,
             pbf1[2] * zbfofac,
-            pbf1[3] * zbfofac + _ad.div(zbfnfac * number[_KI], safe_zaerni),
-            pbf1[4] * zbfofac + _ad.div(zbfnfac * number[_AI], safe_zaerni),
-            pbf1[5] * zbfofac + _ad.div(zbfnfac * number[_CI], safe_zaerni),
+            pbf1[3] * zbfofac + _ad.div(zbfnfac * number[_KI], safe_zaerni, hold=HOLD_AERNL),
+            pbf1[4] * zbfofac + _ad.div(zbfnfac * number[_AI], safe_zaerni, hold=HOLD_AERNL),
+            pbf1[5] * zbfofac + _ad.div(zbfnfac * number[_CI], safe_zaerni, hold=HOLD_AERNL),
         ]
         # Ordered sum matching mo_ham_m7.F90:4425-4436 DO kmod=1,nclass.
         zbftot = p1_s[0]
@@ -592,7 +606,7 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         has_zbftot = jnp.abs(zbftot) > eps
         safe_zbftot = jnp.where(has_zbftot, zbftot, 1.0)
         pbf1 = [
-            jnp.where(mix_gate, jnp.where(has_zbftot, _ad.div(x, safe_zbftot), 0.0), orig)
+            jnp.where(mix_gate, jnp.where(has_zbftot, _ad.div(x, safe_zbftot, hold=HOLD_FRACTION), 0.0), orig)
             for x, orig in zip(p1_s, pbf1)
         ]
         zanli0 = jnp.where(mix_gate, zanli0 + ztloss, zanli0)
@@ -659,9 +673,9 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
     gate5 = (number[_KI] >= CMIN_AERNL) & (crtcst0 > eps)
     gate6 = (number[_AI] >= CMIN_AERNL) & (crtcst1 > eps)
     gate7 = (number[_CI] >= CMIN_AERNL) & (crtcst2 > eps)
-    zcrit_5 = jnp.where(gate5, jnp.minimum(number[_KI], _ad.div(zso4_5, safe_c0)), 0.0)
-    zcrit_6 = jnp.where(gate6, jnp.minimum(number[_AI], _ad.div(zso4_6, safe_c1)), 0.0)
-    zcrit_7 = jnp.where(gate7, jnp.minimum(number[_CI], _ad.div(zso4_7, safe_c2)), 0.0)
+    zcrit_5 = jnp.where(gate5, jnp.minimum(number[_KI], _ad.div(zso4_5, safe_c0, hold=HOLD_MOLEC, keep_numerator=True)), 0.0)
+    zcrit_6 = jnp.where(gate6, jnp.minimum(number[_AI], _ad.div(zso4_6, safe_c1, hold=HOLD_MOLEC, keep_numerator=True)), 0.0)
+    zcrit_7 = jnp.where(gate7, jnp.minimum(number[_CI], _ad.div(zso4_7, safe_c2, hold=HOLD_MOLEC, keep_numerator=True)), 0.0)
 
     # Particle-equivalents (in units of the mean particle ``pttn``) each
     # insoluble mode holds before ageing: section 1's ``ki_factor`` where KI
@@ -699,7 +713,7 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
             factored = (basis - zcrit) * mean_mass18[index] * 1e12
             return jnp.where(mean_mass18[index] > 0.0, factored, mass[index])
         active = (mean_mass18[index] > 0.0) & (basis > 0.0)
-        surviving = _ad.div(basis - zcrit, jnp.where(active, basis, 1.0))
+        surviving = _ad.div(basis - zcrit, jnp.where(active, basis, 1.0), hold=HOLD_AERNL)
         return jnp.where(active, mass[index] * surviving, mass[index])
 
     delta[ISO4KS] = delta[ISO4KS] + insoluble_sulfate3[0]

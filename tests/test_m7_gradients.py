@@ -28,7 +28,7 @@ from jax.test_util import check_grads
 from m7_jax import _ad
 from m7_jax.coagulation import _decay
 from m7_jax.condensation import produce_and_condense
-from m7_jax.constants import ZMIN_COAG
+from m7_jax.constants import CMIN_AERNL, HOLD_MEAN_AERNL, ZMIN_COAG
 from m7_jax.model import FullState, step_all
 from m7_jax.properties import default_kappa_table_path, load_kappa_table
 from tests.m7_case_space import random_cases
@@ -195,4 +195,10 @@ def test_step_all_gradients_match_finite_differences(kappa_table, choice):
     # with cancellation_free=None (the native value's own cancellation noise
     # in the finite difference) and 9.2e-9 with True.
     error = np.abs(np.asarray(reverse) - fine)/scale
-    assert np.max(error[smooth]) <= 1e-6, (np.max(error[smooth]), np.argmax(np.where(smooth, error, 0.)))
+    # A cell with a mode below HOLD_MEAN_AERNL (cm-3) has a held per-particle
+    # mean: its derivative is zero by construction (value unchanged), so the
+    # finite difference does not apply there.
+    held = (np.asarray(base[1]) > CMIN_AERNL) & (np.asarray(base[1]) <= HOLD_MEAN_AERNL)
+    compared = smooth & ~held.any(axis=-1)
+    assert compared.sum() >= n//2, int(compared.sum())
+    assert np.max(error[compared]) <= 1e-6, (np.max(error[compared]), np.argmax(np.where(compared, error, 0.)))
