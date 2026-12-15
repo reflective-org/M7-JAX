@@ -171,6 +171,100 @@ def _kappa_th_offset(temperature, relative_humidity, prepared):
     return (it * prepared.n_rh + ih) * (prepared.n_r * prepared.n_k)
 
 
+def _growth_index_positions(t, rh, log_r, kappa, prepared):
+    """Continuous ``(it, ih, ir, ik)`` positions on the kappa table's axes.
+
+    The native lookup takes ``NINT`` of the T, radius and kappa positions and
+    ``CEILING`` of the compressed-geometric RH one (see
+    :func:`_nearest_index_bounds`, :func:`_relative_humidity_index_bounds`);
+    these are the same positions before rounding, clipped to the table, with
+    node ``k`` of every axis at position ``k``.
+    """
+    def uniform(value, n, lo, hi):
+        return (n - 1) * (jnp.clip(value, lo, hi) - lo) / (hi - lo)
+
+    first_step = prepared.rh_1 - prepared.rh_0
+    compression = (prepared.rh_2 - prepared.rh_1) / first_step
+    arg = 1 - (1 - compression) * (rh - prepared.rh_0) / first_step
+    tiny = jnp.finfo(jnp.result_type(arg)).tiny
+    ih = jnp.log(jnp.maximum(arg, tiny)) / jnp.log(compression)
+    return (uniform(t, prepared.n_t, prepared.t_lo, prepared.t_hi),
+            jnp.clip(ih, 0.0, prepared.n_rh - 1),
+            uniform(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi),
+            uniform(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi))
+
+
+def _growth_nearest(prepared, t, rh, log_r, kappa):
+    """The native nearest-node growth factor (``m7_kappa``'s lookup)."""
+    th_offset = _kappa_th_offset(t, rh, prepared)
+    ik = _nearest_index_bounds(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi)
+    ir = _nearest_index_bounds(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi)
+    return prepared.growth_thrk_flat[th_offset + ir * prepared.n_k + ik]
+
+
+def _growth_interpolated(prepared, t, rh, log_r, kappa):
+    """Quadrilinear interpolant of the growth table at the continuous positions.
+
+    Passes through every node, so it is the curve the nearest-node values
+    follow across bins; it defines only the derivative of
+    :func:`_growth_lookup` (its value is never used).
+    """
+    positions = _growth_index_positions(t, rh, log_r, kappa, prepared)
+    sizes = (prepared.n_t, prepared.n_rh, prepared.n_r, prepared.n_k)
+    lower, frac = [], []
+    for pos, n in zip(positions, sizes):
+        i0 = jnp.clip(jnp.floor(pos), 0, n - 2)
+        lower.append(i0.astype(jnp.int32))
+        frac.append(pos - i0)
+    out = 0.
+    for corner in range(16):
+        bits = [(corner >> axis) & 1 for axis in range(4)]
+        weight = 1.
+        for b, f in zip(bits, frac):
+            weight = weight * (f if b else 1 - f)
+        it, ih, ir, ik = (i + b for i, b in zip(lower, bits))
+        flat = ((it * prepared.n_rh + ih) * prepared.n_r + ir) * prepared.n_k + ik
+        out = out + weight * prepared.growth_thrk_flat[flat]
+    return out
+
+
+def _growth_lookup(prepared, th_offset, t, rh, log_r, kappa, interpolated):
+    """Kappa-table growth factor: native nearest-node value; derivative per ``interpolated``.
+
+    The value is always the native lookup, which is piecewise constant in
+    temperature, RH, dry radius and kappa, so its exact derivative with
+    respect to all four is zero. With ``interpolated`` (static) the value is
+    unchanged bit for bit and the derivative is that of
+    :func:`_growth_interpolated`.
+    """
+    ik = _nearest_index_bounds(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi)
+    ir = _nearest_index_bounds(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi)
+    if not interpolated:
+        return prepared.growth_thrk_flat[th_offset + ir * prepared.n_k + ik]
+    arrays = {name: getattr(prepared, name) for name in _PREPARED_KAPPA_ARRAYS}
+    ints = {name: getattr(prepared, name) for name in PreparedKappaTable._fields if name.startswith('n_')}
+
+    def table(a):
+        return PreparedKappaTable(**a, **ints)
+
+    @jax.custom_jvp
+    def lookup(a, t, rh, log_r, kappa):
+        return _growth_nearest(table(a), t, rh, log_r, kappa)
+
+    @lookup.defjvp
+    def lookup_jvp(primals, tangents):
+        a, *x = primals
+        _, *dx = tangents
+        frozen = jax.tree_util.tree_map(jax.lax.stop_gradient, a)
+        _, tangent = jax.jvp(lambda *v: _growth_interpolated(table(frozen), *v), tuple(x), tuple(dx))
+        primal_out = lookup(*primals)
+        return primal_out, tangent.astype(primal_out.dtype)
+
+    shape = jnp.broadcast_shapes(jnp.shape(t), jnp.shape(rh), jnp.shape(log_r), jnp.shape(kappa))
+    t, rh, log_r, kappa = (jnp.broadcast_to(v, shape) for v in (t, rh, log_r, kappa))
+    return lookup(arrays, t, rh, log_r, kappa)
+
+
 def _pure_sulfate_dry_radius(sulfate, number):
     """Four soluble dry count-median radii [cm] for the pure-sulfate ``water_scheme=1`` path."""
     mean = average_sulfate(sulfate, number)
@@ -434,12 +528,16 @@ class KappaHydration(NamedTuple):
 
 
 def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offset, *, compute_water=True,
-                         sulfate_kappa=SULFATE_KAPPA):
+                         sulfate_kappa=SULFATE_KAPPA, temperature=None, humidity=None,
+                         interpolated_growth_derivative=False):
     """Tuple-of-arrays implementation of ``m7_kappa`` for the four soluble modes.
 
     Returns ``(dry4, wet7, density7, water4)``; the insoluble entries of
     ``wet7``/``density7`` pass ``r_insol3``/``d_insol3`` through, and ``water4``
-    is empty when ``compute_water`` is False.
+    is empty when ``compute_water`` is False. ``interpolated_growth_derivative``
+    (static; needs ``temperature`` and ``humidity``) differentiates the growth
+    lookup through the table's interpolant (:func:`_growth_lookup`); values
+    are unchanged.
     """
     dry_list, wet_list, density_list, water_list = [], [], [], []
     four_pi_over_3 = 4 * PI / 3
@@ -450,11 +548,9 @@ def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offse
         kappa_m = _ad.div(kappa_vol, dry_vol + CEPSSEC)
         active_m = dry_m > CMINRAD
         safe_m = jnp.where(active_m, dry_m, CMINRAD)
-        ik_m = _nearest_index_bounds(kappa_m, prepared.n_k, prepared.k_lo, prepared.k_hi)
-        ir_m = _nearest_index_bounds(
-            jnp.log(_METER_PER_CM * safe_m), prepared.n_r, prepared.r_log_lo, prepared.r_log_hi
-        )
-        growth_m = prepared.growth_thrk_flat[th_offset + ir_m * prepared.n_k + ik_m]
+        growth_m = _growth_lookup(prepared, th_offset, temperature, humidity,
+                                  jnp.log(_METER_PER_CM * safe_m), kappa_m,
+                                  interpolated_growth_derivative)
         wet_m = safe_m * growth_m
 
         cmr_m = CMR2RAM[mode]
