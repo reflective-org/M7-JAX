@@ -16,6 +16,7 @@ from scipy.io import netcdf_file
 from .constants import (PI, AVOGADRO, SO4_MOLAR_MASS, H2SO4_MOLAR_MASS,
     SULFATE_DENSITY, SULFATE_KAPPA, CMIN_AERNL, CMIN_AERML, CMINVOL, CMINRAD,
     CRITICAL_MOLECULES, RAM2CMR, CMR2RAM, WVB, GMB, HOLD_MEAN_AERNL, HOLD_RADIUS, HOLD_VOL, HOLD_VOLFRAC,
+    MODE_RADIUS_BOUNDS,
     COMPONENT_SPECIES, COMPONENT_MODE, SPECIES_DENSITY, SPECIES_KAPPA,
     FAC_UG, FAC_MOLEC, CDCONV, CEPSSEC)
 
@@ -401,8 +402,23 @@ def _empty_mode(number, particle_volume):
     return number * particle_volume <= HOLD_VOLFRAC
 
 
-def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
-    """Compute insoluble-mode ``(KI, AI, CI)`` count-median radii [cm] and densities [g/cm3]."""
+def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3, residue_hold_fraction=0.0):
+    """Compute insoluble-mode ``(KI, AI, CI)`` count-median radii [cm] and densities [g/cm3].
+
+    ``residue_hold_fraction`` (static float, default 0: the exact derivative)
+    changes the derivative only, never a value. Where an insoluble mode's
+    count-median radius is at or below that fraction of the mode's own lower
+    size bound (``MODE_RADIUS_BOUNDS``: KI 5 nm, AI 50 nm, CI 0.5 um), its
+    radius and density are constants in the derivative. Insoluble modes are
+    never repartitioned, so a mode can keep its number after removal
+    processes that act on the mass moments faster (sedimentation, ageing of
+    the mass with the number) have taken almost all its mass: a coarse mode of
+    nanometre "particles" whose mass is a residue. Its radius is then a ratio
+    of residues, and the derivative of anything that reads it (the coating
+    threshold of ``m7_concoag``, settling) is exact only for perturbations far
+    below the residue: at 1e-19 kg/kg of CI dust the ageing slope is 1e4x the
+    secant at any perturbation a sensitivity study applies.
+    """
     radii = []
     densities = []
     for idx, mode in enumerate(range(4, 7)):
@@ -418,6 +434,10 @@ def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
         new_density = _ad.div(mass_sum, safe_volume, hold=HOLD_VOL)
         new_radius = RAM2CMR[mode] * _ad.cbrt_volume(safe_volume / (4 * PI / 3), hold=HOLD_VOL / (4 * PI / 3))
         empty = _empty_mode(number7[mode], volume_sum)
+        if residue_hold_fraction:
+            # MODE_RADIUS_BOUNDS holds the lower bounds of NS, KS, AS, CS; insoluble mode KI/AI/CI
+            # (idx 0/1/2) shares the bounds of KS/AS/CS.
+            empty = empty | (new_radius <= residue_hold_fraction * MODE_RADIUS_BOUNDS[idx + 1])
         radii.append(jnp.where(active, _ad.hold_where(new_radius, empty), prev_r_insol3[idx]))
         densities.append(jnp.where(active, _ad.hold_where(new_density, empty), prev_d_insol3[idx]))
     return tuple(radii), tuple(densities)
