@@ -201,14 +201,6 @@ def _growth_index_positions(t, rh, log_r, kappa, prepared):
             uniform(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi))
 
 
-def _growth_nearest(prepared, t, rh, log_r, kappa):
-    """The native nearest-node growth factor (``m7_kappa``'s lookup)."""
-    th_offset = _kappa_th_offset(t, rh, prepared)
-    ik = _nearest_index_bounds(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi)
-    ir = _nearest_index_bounds(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi)
-    return prepared.growth_thrk_flat[th_offset + ir * prepared.n_k + ik]
-
-
 def _growth_lookup(prepared, th_offset, t, rh, log_r, kappa, interpolated):
     """Kappa-table growth factor: native nearest-node value; derivative per ``interpolated``.
 
