@@ -53,6 +53,10 @@ class PreparedKappaTable(NamedTuple):
     rh_0: object
     rh_1: object
     rh_2: object
+    # (n_t*n_rh*n_r*n_k, 4): slopes of the growth factor at each node along the
+    # (it, ih, ir, ik) index axes (central differences, one-sided at the edges),
+    # in the same flat order; the derivative of the interpolated-growth lookup.
+    growth_slopes_flat: object = None
 
 
 def prepare_kappa_table(table, *, dtype=None):
@@ -66,12 +70,14 @@ def prepare_kappa_table(table, *, dtype=None):
         if dtype is None or table.growth_thrk_flat.dtype == jnp.dtype(dtype):
             return table
         return table._replace(**{name: _ad.frozen(getattr(table, name), dtype)
-                                 for name in _PREPARED_KAPPA_ARRAYS})
+                                 for name in _PREPARED_KAPPA_ARRAYS if getattr(table, name) is not None})
     growth, radius, temperature, humidity, kappa = (_ad.frozen(x, dtype) for x in table)
     n_r, n_t, n_rh, n_k = growth.shape
     log_r = jnp.log(radius)
+    thrk = jnp.transpose(growth, (1, 2, 0, 3))
+    slopes = jnp.stack(jnp.gradient(thrk), axis=-1).reshape(-1, 4)
     return PreparedKappaTable(
-        growth_thrk_flat=jnp.transpose(growth, (1, 2, 0, 3)).reshape(-1),
+        growth_thrk_flat=thrk.reshape(-1), growth_slopes_flat=jax.lax.stop_gradient(slopes),
         n_r=n_r, n_t=n_t, n_rh=n_rh, n_k=n_k,
         r_log_lo=log_r[0], r_log_hi=log_r[-1],
         t_lo=temperature[0], t_hi=temperature[-1],
@@ -203,67 +209,48 @@ def _growth_nearest(prepared, t, rh, log_r, kappa):
     return prepared.growth_thrk_flat[th_offset + ir * prepared.n_k + ik]
 
 
-def _growth_interpolated(prepared, t, rh, log_r, kappa):
-    """Quadrilinear interpolant of the growth table at the continuous positions.
-
-    Passes through every node, so it is the curve the nearest-node values
-    follow across bins; it defines only the derivative of
-    :func:`_growth_lookup` (its value is never used).
-    """
-    positions = _growth_index_positions(t, rh, log_r, kappa, prepared)
-    sizes = (prepared.n_t, prepared.n_rh, prepared.n_r, prepared.n_k)
-    lower, frac = [], []
-    for pos, n in zip(positions, sizes):
-        i0 = jnp.clip(jnp.floor(pos), 0, n - 2)
-        lower.append(i0.astype(jnp.int32))
-        frac.append(pos - i0)
-    out = 0.
-    for corner in range(16):
-        bits = [(corner >> axis) & 1 for axis in range(4)]
-        weight = 1.
-        for b, f in zip(bits, frac):
-            weight = weight * (f if b else 1 - f)
-        it, ih, ir, ik = (i + b for i, b in zip(lower, bits))
-        flat = ((it * prepared.n_rh + ih) * prepared.n_r + ir) * prepared.n_k + ik
-        out = out + weight * prepared.growth_thrk_flat[flat]
-    return out
-
-
 def _growth_lookup(prepared, th_offset, t, rh, log_r, kappa, interpolated):
     """Kappa-table growth factor: native nearest-node value; derivative per ``interpolated``.
 
     The value is always the native lookup, which is piecewise constant in
     temperature, RH, dry radius and kappa, so its exact derivative with
     respect to all four is zero. With ``interpolated`` (static) the value is
-    unchanged bit for bit and the derivative is that of
-    :func:`_growth_interpolated`.
+    unchanged bit for bit and the derivative is the slope of the table at the
+    node the value came from (``growth_slopes_flat``: central differences
+    along each index axis) times the derivative of the continuous index
+    positions (:func:`_growth_index_positions`). That is the slope of the
+    table's multilinear interpolant averaged over the two cells around the
+    node, read with one gather at the lookup's own index.
     """
     ik = _nearest_index_bounds(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi)
     ir = _nearest_index_bounds(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi)
+    flat = th_offset + ir * prepared.n_k + ik
     if not interpolated:
-        return prepared.growth_thrk_flat[th_offset + ir * prepared.n_k + ik]
+        return prepared.growth_thrk_flat[flat]
+    if prepared.growth_slopes_flat is None:
+        raise ValueError('interpolated_growth_derivative needs a table from prepare_kappa_table '
+                         '(growth_slopes_flat)')
     arrays = {name: getattr(prepared, name) for name in _PREPARED_KAPPA_ARRAYS}
     ints = {name: getattr(prepared, name) for name in PreparedKappaTable._fields if name.startswith('n_')}
 
-    def table(a):
-        return PreparedKappaTable(**a, **ints)
-
     @jax.custom_jvp
-    def lookup(a, t, rh, log_r, kappa):
-        return _growth_nearest(table(a), t, rh, log_r, kappa)
+    def lookup(a, flat, t, rh, log_r, kappa):
+        return a['growth_thrk_flat'][flat]
 
     @lookup.defjvp
     def lookup_jvp(primals, tangents):
-        a, *x = primals
-        _, *dx = tangents
-        frozen = jax.tree_util.tree_map(jax.lax.stop_gradient, a)
-        _, tangent = jax.jvp(lambda *v: _growth_interpolated(table(frozen), *v), tuple(x), tuple(dx))
+        a, flat, *x = primals
+        _, _, *dx = tangents
+        frozen = PreparedKappaTable(**jax.tree_util.tree_map(jax.lax.stop_gradient, a), **ints)
+        _, dpos = jax.jvp(lambda *v: _growth_index_positions(*v, frozen), tuple(x), tuple(dx))
+        node = frozen.growth_slopes_flat[flat]
+        tangent = sum(node[..., axis] * dpos[axis] for axis in range(4))
         primal_out = lookup(*primals)
         return primal_out, tangent.astype(primal_out.dtype)
 
-    shape = jnp.broadcast_shapes(jnp.shape(t), jnp.shape(rh), jnp.shape(log_r), jnp.shape(kappa))
-    t, rh, log_r, kappa = (jnp.broadcast_to(v, shape) for v in (t, rh, log_r, kappa))
-    return lookup(arrays, t, rh, log_r, kappa)
+    shape = jnp.broadcast_shapes(jnp.shape(t), jnp.shape(rh), jnp.shape(log_r), jnp.shape(kappa), jnp.shape(flat))
+    t, rh, log_r, kappa, flat = (jnp.broadcast_to(v, shape) for v in (t, rh, log_r, kappa, flat))
+    return lookup(arrays, flat, t, rh, log_r, kappa)
 
 
 def _pure_sulfate_dry_radius(sulfate, number):
@@ -556,7 +543,7 @@ def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offse
     ``wet7``/``density7`` pass ``r_insol3``/``d_insol3`` through, and ``water4``
     is empty when ``compute_water`` is False. ``interpolated_growth_derivative``
     (static; needs ``temperature`` and ``humidity``) differentiates the growth
-    lookup through the table's interpolant (:func:`_growth_lookup`); values
+    lookup through the table's slope at the node read (:func:`_growth_lookup`); values
     are unchanged.
     """
     dry_list, wet_list, density_list, water_list = [], [], [], []

@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from m7_jax.model import SoAState, step_all_soa
-from m7_jax.properties import (_growth_interpolated, _growth_nearest, default_kappa_table_path,
+from m7_jax.properties import (default_kappa_table_path,
                                load_kappa_table, prepare_kappa_table)
 
 jax.config.update("jax_enable_x64", True)
@@ -104,14 +104,20 @@ def test_composition_derivative_is_nonzero_only_when_interpolated(table):
     np.testing.assert_allclose(d_interp, secant, rtol=0.25)
 
 
-def test_interpolant_passes_through_the_nodes(table):
+def test_node_slopes_are_central_differences(table):
+    """The derivative reads the table's slope at each node along each index axis."""
     prepared = prepare_kappa_table(table, dtype=jnp.float64)
-    t_axis = np.linspace(float(prepared.t_lo), float(prepared.t_hi), prepared.n_t)
-    k_axis = np.linspace(float(prepared.k_lo), float(prepared.k_hi), prepared.n_k)
-    r_axis = np.linspace(float(prepared.r_log_lo), float(prepared.r_log_hi), prepared.n_r)
+    sizes = (prepared.n_t, prepared.n_rh, prepared.n_r, prepared.n_k)
+    g = np.asarray(prepared.growth_thrk_flat).reshape(sizes)
+    slopes = np.asarray(prepared.growth_slopes_flat).reshape(sizes + (4,))
     rng = np.random.default_rng(0)
-    it, ir, ik = (rng.integers(0, n, 50) for n in (prepared.n_t, prepared.n_r, prepared.n_k))
-    rh = jnp.full((50,), float(prepared.rh_0))
-    args = (jnp.asarray(t_axis[it]), rh, jnp.asarray(r_axis[ir]), jnp.asarray(k_axis[ik]))
-    np.testing.assert_allclose(np.asarray(_growth_interpolated(prepared, *args)),
-                               np.asarray(_growth_nearest(prepared, *args)), rtol=1e-9)
+    for _ in range(20):
+        node = [int(rng.integers(1, n - 1)) for n in sizes]
+        for axis in range(4):
+            up, down = list(node), list(node)
+            up[axis] += 1
+            down[axis] -= 1
+            np.testing.assert_allclose(slopes[tuple(node) + (axis,)], 0.5 * (g[tuple(up)] - g[tuple(down)]),
+                                       rtol=1e-12, atol=1e-15)
+    edge = [0, 0, 0, 0]
+    np.testing.assert_allclose(slopes[0, 0, 0, 0, 2], g[0, 0, 1, 0] - g[tuple(edge)], rtol=1e-12, atol=1e-15)

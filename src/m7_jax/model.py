@@ -386,7 +386,7 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
     water uptake is a nearest-node lookup (``m7_kappa``), piecewise constant in
     temperature, relative humidity, dry radius and kappa, so its exact
     derivative with respect to all four is zero; True differentiates it through
-    the table's interpolant instead (:func:`properties._growth_lookup`).
+    the table's slope at the node read instead (:func:`properties._growth_lookup`).
 
     ``insoluble_residue_hold`` (static float, default 0: the exact derivative)
     changes the derivative only, never a value: an insoluble mode whose
