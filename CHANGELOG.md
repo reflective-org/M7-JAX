@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    `dnum_all`: the number of sulfate monolayers an insoluble particle needs to
    age into the soluble mode (`m7_coat`). Both defaults reproduce the previous
    results bit for bit.
+ - Three derivative settings on `step_all` and `step_all_soa`, off by default
+   and never changing a value: `resident_hold_share` (hold the nucleation
+   mode's step-start radius in the derivative where its residents are a trace
+   beside what nucleates in the step), `interpolated_growth_derivative`
+   (differentiate the nearest-node kappa-table water uptake through the
+   table's central-difference slope at the node read, `growth_slopes_flat`)
+   and `insoluble_residue_hold` (hold the radius and density of an insoluble
+   mode whose count-median radius is a residue below this fraction of its
+   lower size bound).
 
 ### Changed
  - Forward and reverse derivatives are finite, in float32, in near-empty modes.
