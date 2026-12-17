@@ -82,6 +82,66 @@ def div(x, y, hold=None, keep_numerator=False):
     return _div(x, y, hold, keep_numerator)
 
 
+@functools.partial(jax.custom_jvp, nondiff_argnums=(4, 5))
+def _apportion(value, numerator, count, denominator, hold, scale):
+    return value
+
+
+@_apportion.defjvp
+def _apportion_jvp(hold, scale, primals, tangents):
+    value, numerator, count, denominator = primals
+    _, d_numerator, d_count, d_denominator = tangents
+    live = denominator > hold
+    safe_denominator = jnp.where(denominator > 0, denominator, 1.0)
+    share = count / safe_denominator
+    # A masked cell can meet a zero or denormal denominator; its share only
+    # has to stay finite so that a zero cotangent times it is zero.
+    share = jnp.where(jnp.isfinite(share), share, 0.0)
+    # ``mean`` is formed only where the reservoir is live (denominator above
+    # ``hold``), so neither ``numerator/denominator`` nor ``1/denominator**2``
+    # appears where the denominator is tiny and the numerator's tangent huge.
+    mean = numerator / jnp.where(live, denominator, 1.0)
+    own = share * d_numerator
+    redistribution = jnp.where(live, mean * (d_count - share * d_denominator), 0.0)
+    tangent = scale * (own + redistribution)
+    return value, jnp.broadcast_to(tangent, jnp.shape(value)).astype(jnp.result_type(value))
+
+
+def apportion(value, numerator, count, denominator, hold, scale=1.0):
+    """``value = scale * count * (numerator / denominator)``: an extensive amount
+    carved from a reservoir, differentiated so that the carving conserves it.
+
+    ``numerator`` is a reservoir's extensive quantity (a species mass),
+    ``denominator`` its particle count and ``count`` the particles of it that
+    this product carries (survivors, a loss, a partition of a loss, aged
+    particles). ``value`` is the caller's native expression for the product,
+    returned bit for bit. Its derivative is the share ``s = count/denominator``
+    times the reservoir's own derivative, plus the product rule's
+    redistribution term::
+
+        d(value)/scale = s*d(numerator) + mean*(d(count) - s*d(denominator)),
+        mean = numerator/denominator,
+
+    which is the exact derivative of ``count*numerator/denominator`` arranged
+    so that ``numerator/denominator`` and ``1/denominator**2`` are never
+    formed with a tiny denominator: in native units ``d(numerator)`` reaches
+    1e31 and ``1/denominator`` 1e10, which overflows float32.
+
+    For ``denominator <= hold`` (a static float: the reservoir is empty) the
+    share is a constant and only ``s*d(numerator)`` remains. For any set of
+    products whose counts sum to ``denominator`` the derivatives then sum to
+    ``d(numerator)``, above and below ``hold``: the carving conserves the
+    reservoir in the tangent-linear model as it does in the forward step.
+
+    ``value`` is detached before entering the rule, so the transposed rule
+    never sends a cotangent back through the native quotient, whose partial
+    derivatives can be infinite (a zero cotangent times one is NaN). The rule
+    is linear in the tangents. ``scale`` (a static float) is the unit factor
+    of the native expression.
+    """
+    return _apportion(jax.lax.stop_gradient(value), numerator, count, denominator, hold, scale)
+
+
 def cbrt_volume(x, hold=None):
     """``x**(1/3)`` for a non-negative volume, with a zero derivative at 0.
 
