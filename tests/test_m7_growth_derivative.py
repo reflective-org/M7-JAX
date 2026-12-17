@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from m7_jax.model import SoAState, step_all_soa
-from m7_jax.properties import (default_kappa_table_path,
+from m7_jax.properties import (PreparedKappaTable, default_kappa_table_path,
                                load_kappa_table, prepare_kappa_table)
 
 jax.config.update("jax_enable_x64", True)
@@ -106,7 +106,7 @@ def test_composition_derivative_is_nonzero_only_when_interpolated(table):
 
 def test_node_slopes_are_central_differences(table):
     """The derivative reads the table's slope at each node along each index axis."""
-    prepared = prepare_kappa_table(table, dtype=jnp.float64)
+    prepared = prepare_kappa_table(table, dtype=jnp.float64, growth_slopes=True)
     sizes = (prepared.n_t, prepared.n_rh, prepared.n_r, prepared.n_k)
     g = np.asarray(prepared.growth_thrk_flat).reshape(sizes)
     slopes = np.asarray(prepared.growth_slopes_flat).reshape(sizes + (4,))
@@ -121,3 +121,85 @@ def test_node_slopes_are_central_differences(table):
                                        rtol=1e-12, atol=1e-15)
     edge = [0, 0, 0, 0]
     np.testing.assert_allclose(slopes[0, 0, 0, 0, 2], g[0, 0, 1, 0] - g[tuple(edge)], rtol=1e-12, atol=1e-15)
+
+
+def _table_bytes(prepared):
+    return sum(leaf.nbytes for leaf in jax.tree_util.tree_leaves(prepared) if hasattr(leaf, "nbytes"))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_slopes_are_prepared_only_when_asked_for(table, dtype):
+    plain = prepare_kappa_table(table, dtype=dtype)
+    with_slopes = prepare_kappa_table(table, dtype=dtype, growth_slopes=True)
+    assert plain.growth_slopes_flat is None and with_slopes.growth_slopes_flat is not None
+    assert with_slopes.growth_slopes_flat.shape == (plain.growth_thrk_flat.size, 4)
+    assert _table_bytes(with_slopes) > 4 * _table_bytes(plain)
+    np.testing.assert_array_equal(np.asarray(plain.growth_thrk_flat), np.asarray(with_slopes.growth_thrk_flat))
+    # The slopes are the central differences of the (t, rh, r, k) growth array.
+    thrk = np.asarray(plain.growth_thrk_flat).reshape(plain.n_t, plain.n_rh, plain.n_r, plain.n_k)
+    expected = np.stack(np.gradient(thrk), axis=-1).reshape(-1, 4)
+    np.testing.assert_allclose(np.asarray(with_slopes.growth_slopes_flat), expected,
+                               rtol=1e-5 if dtype == jnp.float32 else 1e-12, atol=1e-7)
+
+
+def test_preparing_a_prepared_table(table):
+    plain = prepare_kappa_table(table, dtype=jnp.float32)
+    with_slopes = prepare_kappa_table(table, dtype=jnp.float32, growth_slopes=True)
+    assert prepare_kappa_table(plain, dtype=jnp.float32) is plain
+    assert prepare_kappa_table(with_slopes, dtype=jnp.float32) is with_slopes
+    assert prepare_kappa_table(with_slopes, dtype=jnp.float32, growth_slopes=True) is with_slopes
+    # A table that has slopes keeps them when they are not asked for.
+    assert prepare_kappa_table(with_slopes) is with_slopes
+    # Slopes are added from the table's own growth array, bit for bit the raw path's.
+    added = prepare_kappa_table(plain, growth_slopes=True)
+    assert added.growth_thrk_flat is plain.growth_thrk_flat
+    np.testing.assert_array_equal(np.asarray(added.growth_slopes_flat), np.asarray(with_slopes.growth_slopes_flat))
+    # The dtype re-cast works with and without slopes.
+    wide = prepare_kappa_table(with_slopes, dtype=jnp.float64)
+    assert wide.growth_thrk_flat.dtype == wide.growth_slopes_flat.dtype == jnp.float64
+    assert prepare_kappa_table(plain, dtype=jnp.float64).growth_slopes_flat is None
+    assert prepare_kappa_table(plain, dtype=jnp.float64, growth_slopes=True).growth_slopes_flat.dtype == jnp.float64
+    # A host that builds the table itself passes the slopes by keyword.
+    fields = {k: v for k, v in plain._asdict().items() if k != "growth_slopes_flat"}
+    rebuilt = PreparedKappaTable(**fields, growth_slopes_flat=with_slopes.growth_slopes_flat)
+    assert rebuilt.growth_slopes_flat is with_slopes.growth_slopes_flat
+    assert PreparedKappaTable(**fields).growth_slopes_flat is None
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_interpolated_growth_derivative_with_any_table_form(table, dtype):
+    """Raw, prepared without slopes and prepared with slopes give identical values and derivatives."""
+    n = 16
+    rh = jnp.asarray(np.linspace(0.6, 0.95, n), dtype)
+    scale = jnp.asarray(np.linspace(0.5, 2.0, n), dtype)
+    met = {k: jnp.full((n,), v, dtype) for k, v in MET.items()}
+
+    def wet_radius(table_form, flag):
+        def f(h, s):
+            mass = [jnp.full((n,), m, dtype) for m in MASS18]
+            mass[2] = mass[2] * s
+            number = [jnp.full((n,), v, dtype) for v in NUMBER7]
+            return step_all_soa(SoAState(tuple(mass), tuple(number), met["gas"]), met["temperature"],
+                                met["pressure"], h, jnp.asarray(720.0, dtype), met["production"], met["cloud"],
+                                table_form, met["forest"], jnp.full((n,), True), nucleation_scheme=0,
+                                organic_scheme=1, compute_valid=False, compute_water=False,
+                                interpolated_growth_derivative=flag).properties.wet_radius[2]
+        return lambda h, s: jax.jvp(f, (h, s), (jnp.ones_like(h), jnp.ones_like(s)))
+
+    raw = type(table)(*(jnp.asarray(x, dtype) for x in table))   # the table's dtype is part of the working dtype
+    forms = (raw, prepare_kappa_table(table, dtype=dtype), prepare_kappa_table(table, dtype=dtype, growth_slopes=True))
+    results = [wet_radius(form, True)(rh, scale) for form in forms]
+    for value, tangent in results[1:]:
+        np.testing.assert_array_equal(np.asarray(value), np.asarray(results[0][0]))
+        np.testing.assert_array_equal(np.asarray(tangent), np.asarray(results[0][1]))
+    default_value = wet_radius(forms[1], False)(rh, scale)[0]
+    np.testing.assert_array_equal(np.asarray(default_value), np.asarray(results[0][0]))
+    assert float(jnp.abs(results[0][1]).max()) > 0.0
+
+
+def test_lookup_without_slopes_names_the_remedy(table):
+    from m7_jax.properties import _growth_lookup
+    prepared = prepare_kappa_table(table, dtype=jnp.float64)
+    with pytest.raises(ValueError, match=r"prepare_kappa_table\(table, growth_slopes=True\)"):
+        _growth_lookup(prepared, jnp.asarray(0), jnp.asarray(280.0), jnp.asarray(0.5), jnp.asarray(-14.0),
+                       jnp.asarray(0.3), True)

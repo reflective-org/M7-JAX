@@ -387,6 +387,9 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
     temperature, relative humidity, dry radius and kappa, so its exact
     derivative with respect to all four is zero; True differentiates it through
     the table's slope at the node read instead (:func:`properties._growth_lookup`).
+    The slopes are four times the size of the table, so the table is prepared
+    with them only when this is True (``prepare_kappa_table(growth_slopes=...)``);
+    a prepared table that is itself a ``jit`` argument must already carry them.
 
     The options named in ``SOA_STATIC_OPTIONS`` are read in Python control
     flow: pass them to ``jax.jit`` as static arguments (``step_all`` takes
@@ -431,7 +434,7 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
      ion_pair_rate) = (jnp.asarray(x, dtype=dtype) for x in (
         temperature, pressure, humidity, timestep, production, cloud_fraction, forest_fraction, ion_pair_rate))
 
-    prepared_table = prepare_kappa_table(table, dtype=dtype)
+    prepared_table = prepare_kappa_table(table, dtype=dtype, growth_slopes=interpolated_growth_derivative)
     if nucleation_scheme == 2:
         if kazil_lovejoy_table is None:
             raise ValueError(

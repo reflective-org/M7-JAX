@@ -56,28 +56,45 @@ class PreparedKappaTable(NamedTuple):
     # (n_t*n_rh*n_r*n_k, 4): slopes of the growth factor at each node along the
     # (it, ih, ir, ik) index axes (central differences, one-sided at the edges),
     # in the same flat order; the derivative of the interpolated-growth lookup.
+    # None unless ``prepare_kappa_table(..., growth_slopes=True)``: the four
+    # slope arrays are four times the table.
     growth_slopes_flat: object = None
 
 
-def prepare_kappa_table(table, *, dtype=None):
+def _growth_slopes_flat(thrk):
+    """``(n_t*n_rh*n_r*n_k, 4)`` central-difference slopes of the ``(t, rh, r, k)`` growth array."""
+    return jax.lax.stop_gradient(jnp.stack(jnp.gradient(thrk), axis=-1).reshape(-1, 4))
+
+
+def prepare_kappa_table(table, *, dtype=None, growth_slopes=False):
     """Prepare a :class:`KappaTable` for fast 1-D gather without AD scatter bloat.
 
     Idempotent: a :class:`PreparedKappaTable` is returned as is, or re-cast
     when ``dtype`` differs. Prepare once outside ``jit`` when the table would
     otherwise be a traced argument, so the transpose is not repeated per call.
+
+    ``growth_slopes`` (static, default False) also builds the node slopes of
+    the growth factor that ``interpolated_growth_derivative`` reads
+    (``growth_slopes_flat``). They are four times the size of the table (108 MiB
+    against 22 MiB in float32), so they exist only when asked for; a prepared
+    table that lacks them gets them from its own ``growth_thrk_flat``, and one
+    that has them keeps them whether or not they are asked for.
     """
     if isinstance(table, PreparedKappaTable):
-        if dtype is None or table.growth_thrk_flat.dtype == jnp.dtype(dtype):
-            return table
-        return table._replace(**{name: _ad.frozen(getattr(table, name), dtype)
-                                 for name in _PREPARED_KAPPA_ARRAYS if getattr(table, name) is not None})
+        if dtype is not None and table.growth_thrk_flat.dtype != jnp.dtype(dtype):
+            table = table._replace(**{name: _ad.frozen(getattr(table, name), dtype)
+                                      for name in _PREPARED_KAPPA_ARRAYS if getattr(table, name) is not None})
+        if growth_slopes and table.growth_slopes_flat is None:
+            thrk = table.growth_thrk_flat.reshape(table.n_t, table.n_rh, table.n_r, table.n_k)
+            table = table._replace(growth_slopes_flat=_growth_slopes_flat(thrk))
+        return table
     growth, radius, temperature, humidity, kappa = (_ad.frozen(x, dtype) for x in table)
     n_r, n_t, n_rh, n_k = growth.shape
     log_r = jnp.log(radius)
     thrk = jnp.transpose(growth, (1, 2, 0, 3))
-    slopes = jnp.stack(jnp.gradient(thrk), axis=-1).reshape(-1, 4)
     return PreparedKappaTable(
-        growth_thrk_flat=thrk.reshape(-1), growth_slopes_flat=jax.lax.stop_gradient(slopes),
+        growth_thrk_flat=thrk.reshape(-1),
+        growth_slopes_flat=_growth_slopes_flat(thrk) if growth_slopes else None,
         n_r=n_r, n_t=n_t, n_rh=n_rh, n_k=n_k,
         r_log_lo=log_r[0], r_log_hi=log_r[-1],
         t_lo=temperature[0], t_hi=temperature[-1],
@@ -220,8 +237,8 @@ def _growth_lookup(prepared, th_offset, t, rh, log_r, kappa, interpolated):
     if not interpolated:
         return prepared.growth_thrk_flat[flat]
     if prepared.growth_slopes_flat is None:
-        raise ValueError('interpolated_growth_derivative needs a table from prepare_kappa_table '
-                         '(growth_slopes_flat)')
+        raise ValueError('interpolated_growth_derivative needs the table slopes (growth_slopes_flat): '
+                         'prepare the table with prepare_kappa_table(table, growth_slopes=True)')
     arrays = {name: getattr(prepared, name) for name in _PREPARED_KAPPA_ARRAYS}
     ints = {name: getattr(prepared, name) for name in PreparedKappaTable._fields if name.startswith('n_')}
 
