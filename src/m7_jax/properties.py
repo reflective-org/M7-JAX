@@ -15,7 +15,8 @@ from scipy.io import netcdf_file
 
 from .constants import (PI, AVOGADRO, SO4_MOLAR_MASS, H2SO4_MOLAR_MASS,
     SULFATE_DENSITY, SULFATE_KAPPA, CMIN_AERNL, CMIN_AERML, CMINVOL, CMINRAD,
-    CRITICAL_MOLECULES, RAM2CMR, CMR2RAM, WVB, GMB,
+    CRITICAL_MOLECULES, RAM2CMR, CMR2RAM, WVB, GMB, HOLD_MEAN_AERNL, HOLD_RADIUS, HOLD_VOL, HOLD_VOLFRAC,
+    MODE_RADIUS_BOUNDS,
     COMPONENT_SPECIES, COMPONENT_MODE, SPECIES_DENSITY, SPECIES_KAPPA,
     FAC_UG, FAC_MOLEC, CDCONV, CEPSSEC)
 
@@ -52,25 +53,48 @@ class PreparedKappaTable(NamedTuple):
     rh_0: object
     rh_1: object
     rh_2: object
+    # (n_t*n_rh*n_r*n_k, 4): slopes of the growth factor at each node along the
+    # (it, ih, ir, ik) index axes (central differences, one-sided at the edges),
+    # in the same flat order; the derivative of the interpolated-growth lookup.
+    # None unless ``prepare_kappa_table(..., growth_slopes=True)``: the four
+    # slope arrays are four times the table.
+    growth_slopes_flat: object = None
 
 
-def prepare_kappa_table(table, *, dtype=None):
+def _growth_slopes_flat(thrk):
+    """``(n_t*n_rh*n_r*n_k, 4)`` central-difference slopes of the ``(t, rh, r, k)`` growth array."""
+    return jax.lax.stop_gradient(jnp.stack(jnp.gradient(thrk), axis=-1).reshape(-1, 4))
+
+
+def prepare_kappa_table(table, *, dtype=None, growth_slopes=False):
     """Prepare a :class:`KappaTable` for fast 1-D gather without AD scatter bloat.
 
     Idempotent: a :class:`PreparedKappaTable` is returned as is, or re-cast
     when ``dtype`` differs. Prepare once outside ``jit`` when the table would
     otherwise be a traced argument, so the transpose is not repeated per call.
+
+    ``growth_slopes`` (static, default False) also builds the node slopes of
+    the growth factor that ``interpolated_growth_derivative`` reads
+    (``growth_slopes_flat``). They are four times the size of the table (108 MiB
+    against 22 MiB in float32), so they exist only when asked for; a prepared
+    table that lacks them gets them from its own ``growth_thrk_flat``, and one
+    that has them keeps them whether or not they are asked for.
     """
     if isinstance(table, PreparedKappaTable):
-        if dtype is None or table.growth_thrk_flat.dtype == jnp.dtype(dtype):
-            return table
-        return table._replace(**{name: _ad.frozen(getattr(table, name), dtype)
-                                 for name in _PREPARED_KAPPA_ARRAYS})
+        if dtype is not None and table.growth_thrk_flat.dtype != jnp.dtype(dtype):
+            table = table._replace(**{name: _ad.frozen(getattr(table, name), dtype)
+                                      for name in _PREPARED_KAPPA_ARRAYS if getattr(table, name) is not None})
+        if growth_slopes and table.growth_slopes_flat is None:
+            thrk = table.growth_thrk_flat.reshape(table.n_t, table.n_rh, table.n_r, table.n_k)
+            table = table._replace(growth_slopes_flat=_growth_slopes_flat(thrk))
+        return table
     growth, radius, temperature, humidity, kappa = (_ad.frozen(x, dtype) for x in table)
     n_r, n_t, n_rh, n_k = growth.shape
     log_r = jnp.log(radius)
+    thrk = jnp.transpose(growth, (1, 2, 0, 3))
     return PreparedKappaTable(
-        growth_thrk_flat=jnp.transpose(growth, (1, 2, 0, 3)).reshape(-1),
+        growth_thrk_flat=thrk.reshape(-1),
+        growth_slopes_flat=_growth_slopes_flat(thrk) if growth_slopes else None,
         n_r=n_r, n_t=n_t, n_rh=n_rh, n_k=n_k,
         r_log_lo=log_r[0], r_log_hi=log_r[-1],
         t_lo=temperature[0], t_hi=temperature[-1],
@@ -133,7 +157,8 @@ def average_sulfate(sulfate, number):
     number = jnp.asarray(number, dtype=sulfate.dtype)[..., :4]
     active = (number > CMIN_AERNL) & (sulfate > CMIN_AERML)
     fallback = jnp.array((CRITICAL_MOLECULES, 0., 0., 0.), dtype=sulfate.dtype)
-    return jnp.maximum(jnp.where(active, sulfate/jnp.where(active, number, 1.), fallback), 0.)
+    mean = _ad.div(sulfate, jnp.where(active, number, 1.), hold=HOLD_MEAN_AERNL)
+    return jnp.maximum(jnp.where(active, mean, fallback), 0.)
 
 
 def _pad(values):
@@ -170,13 +195,80 @@ def _kappa_th_offset(temperature, relative_humidity, prepared):
     return (it * prepared.n_rh + ih) * (prepared.n_r * prepared.n_k)
 
 
+def _growth_index_positions(t, rh, log_r, kappa, prepared):
+    """Continuous ``(it, ih, ir, ik)`` positions on the kappa table's axes.
+
+    The native lookup takes ``NINT`` of the T, radius and kappa positions and
+    ``CEILING`` of the compressed-geometric RH one (see
+    :func:`_nearest_index_bounds`, :func:`_relative_humidity_index_bounds`);
+    these are the same positions before rounding, clipped to the table, with
+    node ``k`` of every axis at position ``k``.
+    """
+    def uniform(value, n, lo, hi):
+        return (n - 1) * (jnp.clip(value, lo, hi) - lo) / (hi - lo)
+
+    first_step = prepared.rh_1 - prepared.rh_0
+    compression = (prepared.rh_2 - prepared.rh_1) / first_step
+    arg = 1 - (1 - compression) * (rh - prepared.rh_0) / first_step
+    tiny = jnp.finfo(jnp.result_type(arg)).tiny
+    ih = jnp.log(jnp.maximum(arg, tiny)) / jnp.log(compression)
+    return (uniform(t, prepared.n_t, prepared.t_lo, prepared.t_hi),
+            jnp.clip(ih, 0.0, prepared.n_rh - 1),
+            uniform(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi),
+            uniform(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi))
+
+
+def _growth_lookup(prepared, th_offset, t, rh, log_r, kappa, interpolated):
+    """Kappa-table growth factor: native nearest-node value; derivative per ``interpolated``.
+
+    The value is always the native lookup, which is piecewise constant in
+    temperature, RH, dry radius and kappa, so its exact derivative with
+    respect to all four is zero. With ``interpolated`` (static) the value is
+    unchanged bit for bit and the derivative is the slope of the table at the
+    node the value came from (``growth_slopes_flat``: central differences
+    along each index axis) times the derivative of the continuous index
+    positions (:func:`_growth_index_positions`). That is the slope of the
+    table's multilinear interpolant averaged over the two cells around the
+    node, read with one gather at the lookup's own index.
+    """
+    ik = _nearest_index_bounds(kappa, prepared.n_k, prepared.k_lo, prepared.k_hi)
+    ir = _nearest_index_bounds(log_r, prepared.n_r, prepared.r_log_lo, prepared.r_log_hi)
+    flat = th_offset + ir * prepared.n_k + ik
+    if not interpolated:
+        return prepared.growth_thrk_flat[flat]
+    if prepared.growth_slopes_flat is None:
+        raise ValueError('interpolated_growth_derivative needs the table slopes (growth_slopes_flat): '
+                         'prepare the table with prepare_kappa_table(table, growth_slopes=True)')
+    arrays = {name: getattr(prepared, name) for name in _PREPARED_KAPPA_ARRAYS}
+    ints = {name: getattr(prepared, name) for name in PreparedKappaTable._fields if name.startswith('n_')}
+
+    @jax.custom_jvp
+    def lookup(a, flat, t, rh, log_r, kappa):
+        return a['growth_thrk_flat'][flat]
+
+    @lookup.defjvp
+    def lookup_jvp(primals, tangents):
+        a, flat, *x = primals
+        _, _, *dx = tangents
+        frozen = PreparedKappaTable(**jax.tree_util.tree_map(jax.lax.stop_gradient, a), **ints)
+        _, dpos = jax.jvp(lambda *v: _growth_index_positions(*v, frozen), tuple(x), tuple(dx))
+        node = frozen.growth_slopes_flat[flat]
+        tangent = sum(node[..., axis] * dpos[axis] for axis in range(4))
+        primal_out = lookup(*primals)
+        return primal_out, tangent.astype(primal_out.dtype)
+
+    shape = jnp.broadcast_shapes(jnp.shape(t), jnp.shape(rh), jnp.shape(log_r), jnp.shape(kappa), jnp.shape(flat))
+    t, rh, log_r, kappa, flat = (jnp.broadcast_to(v, shape) for v in (t, rh, log_r, kappa, flat))
+    return lookup(arrays, flat, t, rh, log_r, kappa)
+
+
 def _pure_sulfate_dry_radius(sulfate, number):
     """Four soluble dry count-median radii [cm] for the pure-sulfate ``water_scheme=1`` path."""
     mean = average_sulfate(sulfate, number)
     ram = jnp.asarray(RAM2CMR[:4], dtype=mean.dtype)
     dry_mass = SO4_MOLAR_MASS/AVOGADRO*mean
     volume = dry_mass/SULFATE_DENSITY
-    return ram*(volume/(4*PI/3))**(1/3)
+    return ram*_ad.cbrt_volume(volume/(4*PI/3), hold=(HOLD_RADIUS/ram)**3)
 
 
 def properties(sulfate, number, temperature, humidity, table=None, *, water_scheme=1, pressure=101325., previous=None,
@@ -198,7 +290,7 @@ def properties(sulfate, number, temperature, humidity, table=None, *, water_sche
         prepared = prepare_kappa_table(table, dtype=dtype)
         dry_mass = SO4_MOLAR_MASS/AVOGADRO*mean
         volume = dry_mass/SULFATE_DENSITY
-        dry = ram*(volume/(4*PI/3))**(1/3)
+        dry = ram*_ad.cbrt_volume(volume/(4*PI/3), hold=(HOLD_RADIUS/ram)**3)
         active = dry > CMINRAD
         safe = jnp.where(active, dry, CMINRAD)
         kap = SO4_MOLAR_MASS/AVOGADRO*sulfate_kappa*(mean/SULFATE_DENSITY)/(volume+CEPSSEC)
@@ -282,14 +374,47 @@ def _average_pttn_soa(mass18, number7, *, soluble_only=False):
         m_j = mass18[jn]
         active = (n_m > CMIN_AERNL) & (m_j > CMIN_AERML)
         safe_number = jnp.where(active, n_m, 1.)
-        value = _ad.div(unitfac * m_j, safe_number)
+        # The mean particle of a mode with fewer than HOLD_MEAN_AERNL particles is
+        # a constant in the derivative (the value is unchanged): its
+        # derivative is 1/number times a tangent of the mass, which overflows
+        # float32 just above the existence gate. Above HOLD_MEAN_AERNL the mean is
+        # differentiated exactly, so that number * mean keeps the identity as
+        # its derivative with respect to the mass.
+        value = _ad.div(unitfac * m_j, safe_number, hold=HOLD_MEAN_AERNL)
         fallback = CRITICAL_MOLECULES if jn == 0 else 0.
         pttn.append(jnp.maximum(jnp.where(active, value, fallback), 0.))
     return tuple(pttn)
 
 
-def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
-    """Compute insoluble-mode ``(KI, AI, CI)`` count-median radii [cm] and densities [g/cm3]."""
+def _empty_mode(number, particle_volume):
+    """True where the mode's particles fill less than ``HOLD_VOLFRAC`` of the air.
+
+    ``number`` [cm-3] times the mean particle volume [cm3]. A mode this empty
+    has radius and density that no consumer reads (each is weighted by the
+    mode's number), while their derivatives with respect to its mass and
+    number grow like 1 over the mode's volume: they are constants in the
+    derivative, never in the value.
+    """
+    return number * particle_volume <= HOLD_VOLFRAC
+
+
+def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3, residue_hold_fraction=0.0):
+    """Compute insoluble-mode ``(KI, AI, CI)`` count-median radii [cm] and densities [g/cm3].
+
+    ``residue_hold_fraction`` (static float, default 0: the exact derivative)
+    changes the derivative only, never a value. Where an insoluble mode's
+    count-median radius is at or below that fraction of the mode's own lower
+    size bound (``MODE_RADIUS_BOUNDS``: KI 5 nm, AI 50 nm, CI 0.5 um), its
+    radius and density are constants in the derivative. Insoluble modes are
+    never repartitioned, so a mode can keep its number after removal
+    processes that act on the mass moments faster (sedimentation, ageing of
+    the mass with the number) have taken almost all its mass: a coarse mode of
+    nanometre "particles" whose mass is a residue. Its radius is then a ratio
+    of residues, and the derivative of anything that reads it (the coating
+    threshold of ``m7_concoag``, settling) is exact only for perturbations far
+    below the residue: at 1e-19 kg/kg of CI dust the ageing slope is 1e4x the
+    secant at any perturbation a sensitivity study applies.
+    """
     radii = []
     densities = []
     for idx, mode in enumerate(range(4, 7)):
@@ -302,10 +427,15 @@ def _insoluble_geometry_soa(pttn18, number7, prev_r_insol3, prev_d_insol3):
             volume_sum = volume_sum + pttn18[jn] / den
         active = (number7[mode] > CMIN_AERNL) & (volume_sum > CMINVOL)
         safe_volume = jnp.where(active, volume_sum, 1.)
-        new_density = _ad.div(mass_sum, safe_volume)
-        new_radius = RAM2CMR[mode] * _ad.cbrt_volume(safe_volume / (4 * PI / 3))
-        radii.append(jnp.where(active, new_radius, prev_r_insol3[idx]))
-        densities.append(jnp.where(active, new_density, prev_d_insol3[idx]))
+        new_density = _ad.div(mass_sum, safe_volume, hold=HOLD_VOL)
+        new_radius = RAM2CMR[mode] * _ad.cbrt_volume(safe_volume / (4 * PI / 3), hold=HOLD_VOL / (4 * PI / 3))
+        empty = _empty_mode(number7[mode], volume_sum)
+        if residue_hold_fraction:
+            # MODE_RADIUS_BOUNDS holds the lower bounds of NS, KS, AS, CS; insoluble mode KI/AI/CI
+            # (idx 0/1/2) shares the bounds of KS/AS/CS.
+            empty = empty | (new_radius <= residue_hold_fraction * MODE_RADIUS_BOUNDS[idx + 1])
+        radii.append(jnp.where(active, _ad.hold_where(new_radius, empty), prev_r_insol3[idx]))
+        densities.append(jnp.where(active, _ad.hold_where(new_density, empty), prev_d_insol3[idx]))
     return tuple(radii), tuple(densities)
 
 
@@ -333,8 +463,12 @@ def _soluble_mode_sums(pttn18, mode, sulfate_kappa=SULFATE_KAPPA):
     return dry_mass, dry_vol, kappa_vol
 
 
-def _dry_radius(mode, dry_vol):
-    return RAM2CMR[mode] * _ad.cbrt_volume(dry_vol / (4 * PI / 3))
+def _dry_radius(mode, dry_vol, number):
+    # A dry count-median radius at or below HOLD_RADIUS, or of a mode that
+    # fills less than HOLD_VOLFRAC of the air, is a constant in the derivative.
+    hold_x = (HOLD_RADIUS / RAM2CMR[mode])**3
+    radius = RAM2CMR[mode] * _ad.cbrt_volume(dry_vol / (4 * PI / 3), hold=hold_x)
+    return _ad.hold_where(radius, _empty_mode(number, dry_vol))
 
 
 def _soluble_dry_radius_soa(mass18, number7):
@@ -344,7 +478,7 @@ def _soluble_dry_radius_soa(mass18, number7):
     without the growth-factor lookup and wet/insoluble geometry it does not need.
     """
     pttn = _average_pttn_soa(mass18, number7, soluble_only=True)
-    return tuple(_dry_radius(mode, _soluble_mode_sums(pttn, mode)[1]) for mode in range(4))
+    return tuple(_dry_radius(mode, _soluble_mode_sums(pttn, mode)[1], number7[mode]) for mode in range(4))
 
 
 def average_properties(mass, number, *, previous=None):
@@ -410,36 +544,39 @@ class KappaHydration(NamedTuple):
 
 
 def _kappa_hydration_soa(pttn18, number7, r_insol3, d_insol3, prepared, th_offset, *, compute_water=True,
-                         sulfate_kappa=SULFATE_KAPPA):
+                         sulfate_kappa=SULFATE_KAPPA, temperature=None, humidity=None,
+                         interpolated_growth_derivative=False):
     """Tuple-of-arrays implementation of ``m7_kappa`` for the four soluble modes.
 
     Returns ``(dry4, wet7, density7, water4)``; the insoluble entries of
     ``wet7``/``density7`` pass ``r_insol3``/``d_insol3`` through, and ``water4``
-    is empty when ``compute_water`` is False.
+    is empty when ``compute_water`` is False. ``interpolated_growth_derivative``
+    (static; needs ``temperature`` and ``humidity``) differentiates the growth
+    lookup through the table's slope at the node read (:func:`_growth_lookup`); values
+    are unchanged.
     """
     dry_list, wet_list, density_list, water_list = [], [], [], []
     four_pi_over_3 = 4 * PI / 3
     for mode in range(4):
         dry_mass, dry_vol, kappa_vol = _soluble_mode_sums(pttn18, mode, sulfate_kappa)
-        dry_m = _dry_radius(mode, dry_vol)
+        dry_m = _dry_radius(mode, dry_vol, number7[mode])
+        empty_m = _empty_mode(number7[mode], dry_vol)
         kappa_m = _ad.div(kappa_vol, dry_vol + CEPSSEC)
         active_m = dry_m > CMINRAD
         safe_m = jnp.where(active_m, dry_m, CMINRAD)
-        ik_m = _nearest_index_bounds(kappa_m, prepared.n_k, prepared.k_lo, prepared.k_hi)
-        ir_m = _nearest_index_bounds(
-            jnp.log(_METER_PER_CM * safe_m), prepared.n_r, prepared.r_log_lo, prepared.r_log_hi
-        )
-        growth_m = prepared.growth_thrk_flat[th_offset + ir_m * prepared.n_k + ik_m]
+        growth_m = _growth_lookup(prepared, th_offset, temperature, humidity,
+                                  jnp.log(_METER_PER_CM * safe_m), kappa_m,
+                                  interpolated_growth_derivative)
         wet_m = safe_m * growth_m
 
         cmr_m = CMR2RAM[mode]
         dry_pvol = four_pi_over_3 * (cmr_m * safe_m) ** 3
         wet_pvol = four_pi_over_3 * (cmr_m * wet_m) ** 3
         water_mass = wet_pvol - dry_pvol
-        dens_m = _ad.div(dry_mass + water_mass, wet_pvol)
+        dens_m = _ad.hold_where(_ad.div(dry_mass + water_mass, wet_pvol, hold=HOLD_VOL), empty_m)
 
         dry_list.append(dry_m)
-        wet_list.append(jnp.where(active_m, wet_m, dry_m))
+        wet_list.append(jnp.where(active_m, _ad.hold_where(wet_m, empty_m), dry_m))
         density_list.append(jnp.where(active_m, dens_m, 1.))
         if compute_water:
             water_list.append(jnp.where(active_m, 1e3 * number7[mode] * water_mass, 0.))

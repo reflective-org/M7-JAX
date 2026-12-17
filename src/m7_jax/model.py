@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import _ad
 from .constants import PI, AVOGADRO, SO4_MOLAR_MASS, H2SO4_MOLAR_MASS, SULFATE_DENSITY, CMR2RAM, SULFATE_KAPPA
 from .properties import (
     properties, Properties, prepare_kappa_table, _kappa_th_offset, _average_pttn_soa,
@@ -189,7 +190,8 @@ class SoAStepResult(NamedTuple):
 
 
 FULL_STATIC_OPTIONS = ('coagulation', 'condensation', 'nucleation_scheme', 'organic_scheme',
-                       'cancellation_free', 'chunk_size', 'remat_chunks')
+                       'cancellation_free', 'chunk_size', 'remat_chunks', 'interpolated_growth_derivative',
+                       'insoluble_residue_hold', 'resident_hold_share')
 SOA_STATIC_OPTIONS = FULL_STATIC_OPTIONS + ('compute_valid', 'compute_water')
 
 
@@ -230,11 +232,40 @@ def _full_input_valid(cell_shape, mass18, number7, gas, temperature, pressure, h
     return valid & ((in_pbl == 0) | (in_pbl == 1))
 
 
+def _hold_resident_geometry(wet7, density7, resident, nucleated, share):
+    """Hold the nucleation mode's step-start radius and density where its
+    residents are a trace beside the particles nucleated in the step.
+
+    ``m7_dnum`` coagulates the whole nucleation mode, residents plus the
+    particles just formed, with kernels evaluated at the residents' wet
+    radius (``pm6rp`` from ``m7_averageproperties`` at the start of the
+    step). That radius is ``(mass/number)**(1/3)`` of whatever the mode held
+    before the step. Where the residents are a trace (1e-6 cm-3 beside
+    hundreds of new particles per cm3) the slope of the step's outcome with
+    respect to the trace's number or mass is the outcome times
+    ``-(1/3) d ln(loss)/d ln r`` over the trace: a gain of order 1e6 that
+    holds only for perturbations smaller than the trace itself, while any
+    perturbation a step makes to the mode is of the size of the new
+    particles. Here the radius and density are constants in the derivative
+    wherever ``resident <= share * (resident + nucleated)``; the residents'
+    own number and mass, the nucleated number and every other mode keep
+    their exact derivatives. Values are unchanged bit for bit. ``share``
+    is static; 0 returns the exact derivative and adds nothing to the trace.
+    """
+    if not share:
+        return wet7, density7
+    trace = resident <= share * (resident + nucleated)
+    return ((_ad.hold_where(wet7[0], trace), *wet7[1:]),
+            (_ad.hold_where(density7[0], trace), *density7[1:]))
+
+
 def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, timestep,
                        production, cloud_fraction, forest_fraction, in_pbl, ion_pair_rate,
                        prepared_table, prepared_kl_table, *, coagulation, condensation,
                        nucleation_scheme, organic_scheme, cancellation_free,
-                       compute_valid, compute_water, sulfate_kappa, so4_coating_threshold):
+                       compute_valid, compute_water, sulfate_kappa, so4_coating_threshold,
+                       resident_hold_share=0.0, interpolated_growth_derivative=False,
+                       insoluble_residue_hold=0.0):
     dtype = mass18[0].dtype
     cell_shape = jnp.broadcast_shapes(mass18[0].shape, number7[0].shape, gas.shape)
     if compute_valid:
@@ -251,10 +282,12 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
     zero_insol3 = (zero_cell,) * 3
 
     pttn1 = _average_pttn_soa(mass18, number7)
-    r_insol1, d_insol1 = _insoluble_geometry_soa(pttn1, number7, zero_insol3, zero_insol3)
+    r_insol1, d_insol1 = _insoluble_geometry_soa(pttn1, number7, zero_insol3, zero_insol3,
+                                                insoluble_residue_hold)
     _, wet1, density1, _ = _kappa_hydration_soa(
         pttn1, number7, r_insol1, d_insol1, prepared_table, th_offset, compute_water=False,
-        sulfate_kappa=sulfate_kappa,
+        sulfate_kappa=sulfate_kappa, temperature=t_arr, humidity=rh_arr,
+        interpolated_growth_derivative=interpolated_growth_derivative,
     )
 
     if condensation:
@@ -282,6 +315,8 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
         delta18 = (zero_cell,) * 18
 
     if nucleation_scheme or organic_scheme or coagulation:
+        wet1, density1 = _hold_resident_geometry(wet1, density1, number7[0], new_number,
+                                                 resident_hold_share)
         mass18, number7, _ = _dnum_all_soa(
             mass18, number7, t_arr, p_arr, wet1, density1, insoluble_sulfate3,
             new_number, delta18, pttn1, timestep,
@@ -294,10 +329,13 @@ def _step_all_soa_core(mass18, number7, gas, temperature, pressure, humidity, ti
         mass18, number7 = _repartition_all_soa(mass18, number7, dry_mid4)
 
     pttn_final = _average_pttn_soa(mass18, number7)
-    r_insol_final, d_insol_final = _insoluble_geometry_soa(pttn_final, number7, r_insol1, d_insol1)
+    r_insol_final, d_insol_final = _insoluble_geometry_soa(pttn_final, number7, r_insol1, d_insol1,
+                                                          insoluble_residue_hold)
     dry_final4, wet_final7, density_final7, water_final4 = _kappa_hydration_soa(
         pttn_final, number7, r_insol_final, d_insol_final, prepared_table, th_offset,
-        compute_water=compute_water, sulfate_kappa=sulfate_kappa,
+        compute_water=compute_water,
+        sulfate_kappa=sulfate_kappa, temperature=t_arr, humidity=rh_arr,
+        interpolated_growth_derivative=interpolated_growth_derivative,
     )
 
     valid = None
@@ -318,7 +356,8 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
                  nucleation_scheme=1, organic_scheme=0, ion_pair_rate=None, kazil_lovejoy_table=None,
                  cancellation_free=None, compute_valid=True, compute_water=True,
                  chunk_size=None, remat_chunks=True, sulfate_kappa=SULFATE_KAPPA,
-                 so4_coating_threshold=SO4_COATING_THRESHOLD):
+                 so4_coating_threshold=SO4_COATING_THRESHOLD, resident_hold_share=0.0,
+                 interpolated_growth_derivative=False, insoluble_residue_hold=0.0):
     """Cell-minor tuple-of-arrays entry point for the 18-component HAM M7 step.
 
     Identical physics and numerical rounding to :func:`step_all`, without
@@ -337,6 +376,30 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
     sulfate layers an insoluble particle needs to age into the soluble mode
     (``m7_coat``). Both are plain scalars; the defaults reproduce the native
     values bit for bit.
+
+    ``resident_hold_share`` (static float, default 0: the exact derivative)
+    changes the derivative only, never a value: see
+    :func:`_hold_resident_geometry`.
+
+    ``interpolated_growth_derivative`` (static bool, default False: the exact
+    derivative) changes the derivative only, never a value. The kappa-table
+    water uptake is a nearest-node lookup (``m7_kappa``), piecewise constant in
+    temperature, relative humidity, dry radius and kappa, so its exact
+    derivative with respect to all four is zero; True differentiates it through
+    the table's slope at the node read instead (:func:`properties._growth_lookup`).
+    The slopes are four times the size of the table, so the table is prepared
+    with them only when this is True (``prepare_kappa_table(growth_slopes=...)``);
+    a prepared table that is itself a ``jit`` argument must already carry them.
+
+    The options named in ``SOA_STATIC_OPTIONS`` are read in Python control
+    flow: pass them to ``jax.jit`` as static arguments (``step_all`` takes
+    ``FULL_STATIC_OPTIONS``).
+
+    ``insoluble_residue_hold`` (static float, default 0: the exact derivative)
+    changes the derivative only, never a value: an insoluble mode whose
+    count-median radius is at or below this fraction of its lower size bound
+    has a constant radius and density in the derivative
+    (:func:`properties._insoluble_geometry_soa`).
     """
     if nucleation_scheme not in (0, 1, 2):
         raise ValueError('Supported M7 sulfur nucleation schemes are 0, 1 and 2')
@@ -371,7 +434,7 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
      ion_pair_rate) = (jnp.asarray(x, dtype=dtype) for x in (
         temperature, pressure, humidity, timestep, production, cloud_fraction, forest_fraction, ion_pair_rate))
 
-    prepared_table = prepare_kappa_table(table, dtype=dtype)
+    prepared_table = prepare_kappa_table(table, dtype=dtype, growth_slopes=interpolated_growth_derivative)
     if nucleation_scheme == 2:
         if kazil_lovejoy_table is None:
             raise ValueError(
@@ -390,6 +453,9 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
         cancellation_free=cancellation_free,
         compute_valid=compute_valid, compute_water=compute_water,
         sulfate_kappa=sulfate_kappa, so4_coating_threshold=so4_coating_threshold,
+        resident_hold_share=resident_hold_share,
+        interpolated_growth_derivative=interpolated_growth_derivative,
+        insoluble_residue_hold=insoluble_residue_hold,
     )
     aux = (temperature, pressure, humidity, timestep, production, cloud_fraction,
            forest_fraction, in_pbl, ion_pair_rate)
@@ -433,7 +499,8 @@ def step_all(state, temperature, pressure, humidity, timestep, production=0., cl
              table=None, forest_fraction=0., in_pbl=False, *, coagulation=True, condensation=True,
              nucleation_scheme=1, organic_scheme=0, ion_pair_rate=None, kazil_lovejoy_table=None,
              cancellation_free=None, chunk_size=None, remat_chunks=True, sulfate_kappa=SULFATE_KAPPA,
-             so4_coating_threshold=SO4_COATING_THRESHOLD):
+             so4_coating_threshold=SO4_COATING_THRESHOLD, resident_hold_share=0.0,
+             interpolated_growth_derivative=False, insoluble_residue_hold=0.0):
     """The complete native ``m7`` call on the 18-component HAM M7 state.
 
     Native order (mo_ham_m7.F90 ``m7``): mean properties and kappa hydration
@@ -492,6 +559,9 @@ def step_all(state, temperature, pressure, humidity, timestep, production=0., cl
         compute_valid=True, compute_water=True,
         chunk_size=chunk_size, remat_chunks=remat_chunks,
         sulfate_kappa=sulfate_kappa, so4_coating_threshold=so4_coating_threshold,
+        resident_hold_share=resident_hold_share,
+        interpolated_growth_derivative=interpolated_growth_derivative,
+        insoluble_residue_hold=insoluble_residue_hold,
     )
     return FullStepResult(
         FullState(
