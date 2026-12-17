@@ -1,6 +1,6 @@
 # Copyright 2026 Reflective
 # SPDX-License-Identifier: Apache-2.0
-"""Species mass is conserved in the tangent-linear coagulation step.
+"""Species mass is conserved in the tangent-linear step.
 
 Coagulation rebuilds extensive masses as ``particles * mean mass``. A nearly
 empty mode holds its mean mass (mass / number) constant in the derivative, so
@@ -9,7 +9,8 @@ mode's particles it carries times the mode's own mass derivative, plus the
 product rule's redistribution of the counts. Products whose counts sum to the
 mode's number then have derivatives that sum to the mode's mass derivative,
 above and below the hold. The loss split of ``coagulation._split_loss`` obeys
-the same law for the particle budget. These tests pin both, for jvp and vjp.
+the same law for the particle budget. These tests pin both, for jvp and vjp,
+and the species totals of the whole ``step_all``.
 """
 import contextlib
 
@@ -20,10 +21,12 @@ import pytest
 
 from m7_jax import _ad, coagulation
 from m7_jax.constants import (
-    CMIN_AERNL, COMPONENT_MODE, COMPONENT_SPECIES, HOLD_AERNL, HOLD_LOSS_RATE, HOLD_MEAN_AERNL)
-from m7_jax.properties import _average_pttn_soa, _soluble_dry_radius_soa
+    CMIN_AERML, CMIN_AERNL, COMPONENT_MODE, COMPONENT_SPECIES, HOLD_AERNL, HOLD_LOSS_RATE, HOLD_MEAN_AERNL)
+from m7_jax.model import FullState, step_all
+from m7_jax.properties import (
+    _average_pttn_soa, _soluble_dry_radius_soa, default_kappa_table_path, load_kappa_table)
 from m7_jax.redistribution import _repartition_all_soa
-from tests.m7_case_space import _RADIUS, _loguniform
+from tests.m7_case_space import _RADIUS, _loguniform, random_cases
 
 ZMIN = coagulation.ZMIN_COAG
 
@@ -452,3 +455,80 @@ def test_delcoa_float32_derivatives_are_finite():
         assert np.isfinite(np.asarray(d_out)).all()
         _, pullback = jax.vjp(run, *x)
         assert all(np.isfinite(np.asarray(c)).all() for c in jax.jit(pullback)(jnp.ones_like(out)))
+
+
+# --- the whole step ----------------------------------------------------------------
+
+STEP_OPTIONS = {
+    "default": {},
+    "derivative_options": dict(resident_hold_share=0.2, interpolated_growth_derivative=True,
+                               insoluble_residue_hold=0.5),
+    "cancellation_free": dict(cancellation_free=True),
+}
+# Modes moved into a hold band, per cell (cell index modulo 4; 0 leaves the
+# random population as drawn): between HOLD_AERNL and HOLD_MEAN_AERNL the
+# per-particle means are held, between CMIN_AERNL and HOLD_AERNL every hold acts.
+STEP_BANDS = ({}, {1: 3e-8, 4: 3e-8}, {0: 5e-10, 1: 5e-10, 4: 5e-10}, {2: 3e-8, 5: 3e-8, 6: 3e-8})
+# Sulfur (the four sulfate modes and the gas), BC, OC, sea salt, dust.
+STEP_SPECIES = ((0, 4), (4, 8), (8, 12), (12, 14), (14, 18))
+
+
+def _step_cases(n, seed):
+    """Random cells with the modes of ``STEP_BANDS`` scaled into the hold bands at fixed particle size."""
+    cases = random_cases(n, seed)
+    mass, number = cases["mass"].copy(), cases["number"].copy()
+    for cell in range(n):
+        for mode, target in STEP_BANDS[cell % len(STEP_BANDS)].items():
+            if number[cell, mode] > 0:
+                factor = target / number[cell, mode]
+                number[cell, mode] *= factor
+                members = [jn for jn in range(18) if COMPONENT_MODE[jn] == mode]
+                mass[cell, members] *= factor
+    cases.update(mass=mass, number=number)
+    return cases
+
+
+def _species_sums(mass, gas):
+    return jnp.stack([mass[:, lo:hi].sum(-1) + (gas if lo == 0 else 0.0) for lo, hi in STEP_SPECIES], -1)
+
+
+@pytest.mark.parametrize("options", sorted(STEP_OPTIONS))
+@pytest.mark.parametrize("organic", [0, 1])
+def test_step_all_conserves_every_species_in_the_tangent(options, organic):
+    """The tangent of each species' total after ``step_all`` is the total of the input tangents.
+
+    The forward step conserves sulfur (aerosol plus gas, production being a
+    fixed source), BC, OC, sea salt and dust; so does its derivative, with
+    modes in every hold band, for the default and the optional derivatives.
+    On the step without ``_ad.apportion`` the BC and OC mismatch is of order one.
+    """
+    table = load_kappa_table(default_kappa_table_path())
+    cases = _step_cases(48, seed=11)
+    held = (cases["number"] > CMIN_AERNL) & (cases["number"] <= HOLD_MEAN_AERNL)
+    assert held.any(axis=1).sum() >= 24  # the hold bands are populated
+
+    def totals(mass, number, gas):
+        result = step_all(FullState(mass, number, gas), cases["temperature"], cases["pressure"],
+                          cases["relative_humidity"], cases["timestep"], cases["production"],
+                          cases["cloud_fraction"], table, cases["forest_fraction"], cases["in_pbl"],
+                          nucleation_scheme=1, organic_scheme=organic, **STEP_OPTIONS[options])
+        return _species_sums(result.state.mass, result.state.gas)
+
+    primals = tuple(jnp.asarray(cases[name]) for name in ("mass", "number", "gas"))
+    # A BC, OC, sea-salt or dust mass at or below CMIN_AERML, or in a mode at
+    # or below CMIN_AERNL, is not carried by the forward step (its mean is the
+    # native zero), so it has no derivative to conserve and is not perturbed.
+    carried = np.ones(cases["mass"].shape, bool)
+    for jn in range(4, 18):
+        carried[:, jn] = (cases["mass"][:, jn] > CMIN_AERML) & (cases["number"][:, COMPONENT_MODE[jn]] > CMIN_AERNL)
+    assert (carried[:, 4:] & held[:, [COMPONENT_MODE[jn] for jn in range(4, 18)]]).sum() >= 24
+    rng = np.random.default_rng(5)
+    for _ in range(2):
+        tangents = tuple(value * rng.uniform(-1.0, 1.0, value.shape) for value in primals)
+        tangents = (tangents[0] * carried,) + tangents[1:]
+        _, out = jax.jvp(totals, primals, tangents)
+        expected = _species_sums(tangents[0], tangents[2])
+        scale = _species_sums(jnp.abs(tangents[0]), jnp.abs(tangents[2]))
+        assert bool(jnp.all(jnp.isfinite(out)))
+        mismatch = jnp.where(scale > 0, jnp.abs(out - expected) / jnp.where(scale > 0, scale, 1.0), 0.0)
+        assert float(mismatch.max()) < 1e-11, np.asarray(mismatch.max(0))
