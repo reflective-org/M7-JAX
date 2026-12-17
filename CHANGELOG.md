@@ -26,6 +26,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    lower size bound).
 
 ### Changed
+ - Species mass is conserved in the tangent-linear step. Coagulation rebuilds
+   each extensive mass as `particles * mean mass` (survivors, losses, the
+   partition of a loss, aged particles); the mean of a near-empty mode is a
+   constant in the derivative, so such a product is differentiated by
+   `_ad.apportion`: the share of the mode's particles it carries times the
+   mode's own mass derivative, plus the product rule's redistribution of the
+   counts above the hold (`HOLD_AERNL` for sulfate, `HOLD_MEAN_AERNL` for
+   BC/OC/dust). Products whose counts sum to the mode's number have
+   derivatives that sum to the mode's mass derivative, and the mass tangent
+   never forms `d(mass)/number`, which overflows float32. The intra/inter-modal
+   split of a mode's particle loss is the same law with the loss as the
+   reservoir: its two derivatives sum to the loss's derivative whether the
+   total rate is above or below `HOLD_LOSS_RATE`. Values are bit for bit
+   unchanged.
+ - `prepare_kappa_table(table, *, dtype=None, growth_slopes=False)` builds the
+   node slopes (`growth_slopes_flat`, four times the size of the table) only
+   when asked for, and adds them to an already prepared table that lacks them;
+   `step_all` and `step_all_soa` request them exactly when
+   `interpolated_growth_derivative` is True. `resident_hold_share` is a static
+   option of `step_all` (`FULL_STATIC_OPTIONS`) and `step_all_soa`.
  - Forward and reverse derivatives are finite, in float32, in near-empty modes.
    The per-particle quotients, mean radii and densities, condensation-sink and
    coagulation-kernel geometry now differentiate as a constant below a named
