@@ -298,13 +298,22 @@ def _no_source_solution(total, a, b, timestep, *, robust):
 
 
 def _split_loss(total, a, b, inter, total_loss):
-    """Split a mode's particle loss into ``(intra, inter)``-modal parts by the native rate ratio."""
+    """Split a mode's particle loss into ``(intra, inter)``-modal parts by the native rate ratio.
+
+    Each part is the loss times its share of the total rate. The loss is the
+    reservoir being apportioned (:func:`_ad.apportion`), so the two parts'
+    derivatives sum to the derivative of ``total_loss`` whether the rate is
+    above or below ``HOLD_LOSS_RATE``: only the shares' own derivatives, which
+    grow like 1/rate, are held.
+    """
     intra_rate = total * total * a
     inter_rate = total * b
     rate = intra_rate + inter_rate
     safe_rate = jnp.where(rate != 0, rate, 1.0)
-    intra_loss = jnp.where(inter, _ad.div(total_loss * intra_rate, safe_rate, hold=HOLD_LOSS_RATE), total_loss)
-    inter_loss = jnp.where(inter, _ad.div(total_loss * inter_rate, safe_rate, hold=HOLD_LOSS_RATE), 0.0)
+    intra_loss = jnp.where(inter, _ad.apportion(total_loss * intra_rate / safe_rate, total_loss, intra_rate,
+                                                rate, HOLD_LOSS_RATE), total_loss)
+    inter_loss = jnp.where(inter, _ad.apportion(total_loss * inter_rate / safe_rate, total_loss, inter_rate,
+                                                rate, HOLD_LOSS_RATE), 0.0)
     return intra_loss, inter_loss
 
 

@@ -19,6 +19,8 @@ import numpy as np
 import pytest
 
 from m7_jax import _ad, coagulation
+from m7_jax.constants import (
+    HOLD_LOSS_RATE)
 from tests.m7_case_space import _loguniform
 
 ZMIN = coagulation.ZMIN_COAG
@@ -124,5 +126,48 @@ def test_apportion_vjp_is_nan_free_for_a_masked_empty_reservoir():
 
     for c in jax.grad(lambda *a: f(*a).sum(), argnums=(0, 1, 2))(m, n, n):
         assert np.isfinite(np.asarray(c)).all()
+
+
+# --- Loss split ----------------------------------------------------------------------
+
+def _loss_split_case(n, seed):
+    rng = np.random.default_rng(seed)
+    total = _loguniform(rng, 1e-9, 1e4, n)
+    a = _loguniform(rng, 1e-14, 1e-5, n)
+    b = np.where(rng.uniform(size=n) < 0.8, _loguniform(rng, 1e-14, 1e-3, n), 0.0)
+    loss = total * rng.uniform(0.0, 1.0, n)
+    return tuple(jnp.asarray(v) for v in (total, a, b, loss))
+
+
+def test_split_loss_value_is_the_native_quotient_bitwise():
+    total, a, b, loss = _loss_split_case(400, 0)
+    intra, inter = coagulation._split_loss(total, a, b, b >= ZMIN, loss)
+    intra_rate, inter_rate = total * total * a, total * b
+    rate = intra_rate + inter_rate
+    safe = jnp.where(rate != 0, rate, 1.0)
+    np.testing.assert_array_equal(np.asarray(intra),
+                                  np.asarray(jnp.where(b >= ZMIN, loss * intra_rate / safe, loss)))
+    np.testing.assert_array_equal(np.asarray(inter),
+                                  np.asarray(jnp.where(b >= ZMIN, loss * inter_rate / safe, 0.0)))
+
+
+def test_split_loss_derivatives_sum_to_the_loss_derivative():
+    total, a, b, loss = _loss_split_case(400, 1)
+    rate = total * total * a + total * b
+    assert (rate <= HOLD_LOSS_RATE).any() and (rate > HOLD_LOSS_RATE).any()
+    rng = np.random.default_rng(2)
+
+    def parts(*args):
+        return jnp.stack(coagulation._split_loss(args[0], args[1], args[2], args[2] >= ZMIN, args[3]))
+
+    for _ in range(4):
+        tangents = tuple(jnp.asarray(rng.normal(size=400)) * v * 0.1 for v in (total, a, b, loss))
+        d_parts = jax.jvp(parts, (total, a, b, loss), tangents)[1]
+        np.testing.assert_allclose(d_parts.sum(axis=0), tangents[3], rtol=1e-10, atol=1e-300)
+    # vjp: a unit cotangent on both parts returns the loss's unit cotangent.
+    pullback = jax.vjp(parts, total, a, b, loss)[1]
+    grads = pullback(jnp.ones((2, 400)))
+    np.testing.assert_allclose(grads[3], 1.0, rtol=1e-10)
+    assert all(np.isfinite(np.asarray(g)).all() for g in grads)
 
 
