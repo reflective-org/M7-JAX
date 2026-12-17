@@ -191,7 +191,7 @@ class SoAStepResult(NamedTuple):
 
 FULL_STATIC_OPTIONS = ('coagulation', 'condensation', 'nucleation_scheme', 'organic_scheme',
                        'cancellation_free', 'chunk_size', 'remat_chunks', 'interpolated_growth_derivative',
-                       'insoluble_residue_hold')
+                       'insoluble_residue_hold', 'resident_hold_share')
 SOA_STATIC_OPTIONS = FULL_STATIC_OPTIONS + ('compute_valid', 'compute_water')
 
 
@@ -387,6 +387,10 @@ def step_all_soa(state, temperature, pressure, humidity, timestep, production=0.
     temperature, relative humidity, dry radius and kappa, so its exact
     derivative with respect to all four is zero; True differentiates it through
     the table's slope at the node read instead (:func:`properties._growth_lookup`).
+
+    The options named in ``SOA_STATIC_OPTIONS`` are read in Python control
+    flow: pass them to ``jax.jit`` as static arguments (``step_all`` takes
+    ``FULL_STATIC_OPTIONS``).
 
     ``insoluble_residue_hold`` (static float, default 0: the exact derivative)
     changes the derivative only, never a value: an insoluble mode whose

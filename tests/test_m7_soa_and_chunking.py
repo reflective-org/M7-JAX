@@ -412,3 +412,28 @@ def test_factored_and_fraction_ageing_agree_when_mass_matches_mean_mass():
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-12, atol=1e-30)
     aged = np.asarray(fraction[1][4]) < np.asarray(d['number'])[..., 4]
     assert aged.any()
+
+
+def test_derivative_options_are_jit_static_in_both_entry_points():
+    """``resident_hold_share``, ``interpolated_growth_derivative`` and
+    ``insoluble_residue_hold`` select Python control flow, so each entry point lists them as
+    static and a jitted call with non-default values gives the un-jitted call's values."""
+    options = dict(resident_hold_share=0.2, interpolated_growth_derivative=True, insoluble_residue_hold=0.5)
+    assert set(options) <= set(FULL_STATIC_OPTIONS) <= set(SOA_STATIC_OPTIONS)
+    with _x64_mode(True):
+        table = load_kappa_table(ROOT / 'reference' / 'input' / 'lut_kappa.nc')
+        d = _sample_grid_cases(np.float64)
+        meteorology = (d['temperature'], d['pressure'], d['humidity'], d['timestep'], d['production'], d['cloud'])
+        extra = (table, d['forest'], d['in_pbl'])
+        state = FullState(d['mass'], d['number'], d['gas'])
+        full = jax.jit(step_all, static_argnames=FULL_STATIC_OPTIONS)(
+            state, *meteorology, *extra, organic_scheme=1, **options)
+        full_eager = step_all(state, *meteorology, *extra, organic_scheme=1, **options)
+        soa_state = SoAState(tuple(d['mass'][..., i] for i in range(18)),
+                             tuple(d['number'][..., i] for i in range(7)), d['gas'])
+        soa = jax.jit(step_all_soa, static_argnames=SOA_STATIC_OPTIONS)(
+            soa_state, *meteorology, *extra, organic_scheme=1, **options)
+        soa_eager = step_all_soa(soa_state, *meteorology, *extra, organic_scheme=1, **options)
+        for jitted, eager in ((full, full_eager), (soa, soa_eager)):
+            for a, b in zip(jax.tree_util.tree_leaves(jitted), jax.tree_util.tree_leaves(eager)):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=NATIVE_CANCELLATION_RTOL, atol=0)
