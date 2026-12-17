@@ -29,8 +29,12 @@ MODE_RADIUS_BOUNDS = (.0005e-4, .005e-4, .05e-4, .5e-4)  # cm
 
 # Derivative holds. Below these an intensive property of a mode (mean particle
 # mass, radius, density) is a constant in the derivative, never in the value:
-# its derivative grows like 1/reservoir and overflows float32 downstream, while
-# every consumer weights it by the mode's own mass or number.
+# its derivative grows like 1/reservoir and overflows float32 downstream. A
+# consumer that weights the mean by a particle count to rebuild an extensive
+# mass (coagulation's survivors, losses and aged particles) does not read the
+# held mean: it differentiates ``count * mass / number`` as the count's share of
+# the mode times the mode's own mass derivative (``_ad.apportion``), so the
+# species mass is conserved in the derivative above and below the hold.
 HOLD_AERNL = 1e-9  # cm-3 (1 particle per 1000 m3, 10x CMIN_AERNL): a mode this empty has no particle to have a mean
 HOLD_RADIUS = MODE_RADIUS_BOUNDS[0]  # cm: radii at or below the lowest mode bound (0.5 nm) are constants
 HOLD_MOLEC = 1.0  # molecules per particle: a mean particle lighter than one molecule is a constant

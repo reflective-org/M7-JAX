@@ -26,9 +26,9 @@ import jax
 import jax.numpy as jnp
 
 from . import _ad, precision
-from .constants import (BK, CMIN_AERNL, CMINRAD, CMINRHO, COAG_MODE_PAIRS, PI,
-    SIGMA, ZMIN_COAG, EPS_DP, HOLD_RADIUS, HOLD_AERNL, HOLD_MOLEC, HOLD_FRACTION, HOLD_RATE,
-    HOLD_LOSS_RATE)
+from .constants import (BK, CMIN_AERML, CMIN_AERNL, CMINRAD, CMINRHO, COAG_MODE_PAIRS, PI,
+    SIGMA, ZMIN_COAG, EPS_DP, HOLD_RADIUS, HOLD_AERNL, HOLD_MEAN_AERNL, HOLD_MOLEC, HOLD_FRACTION,
+    HOLD_RATE, HOLD_LOSS_RATE, COMPONENT_MODE, COMPONENT_SPECIES, FAC_UG, FAC_MOLEC)
 
 # TODO(lead): move to constants.py's registry once it grows a multi-species
 # section. These are native mo_ham_m7ctl.F90 values not yet exposed there:
@@ -364,23 +364,31 @@ def delcoa(sulfate, number, sulfate_delta, nucleated_number, a, b, fraction1, fr
         average = _ad.div(mass, jnp.where(sufficient, total, 1.0), hold=HOLD_AERNL)
         new, intra, inter = _decay(total, number[..., mode], a[..., mode], b[..., mode], formed, timestep,
                                    robust=robust)
-        updated_mass = jnp.where(active, (new + intra) * average, mass if mode == 0 else sulfate[..., mode])
+
+        def carve(native, count, mass=mass, total=total, sufficient=sufficient):
+            # The mode's mean mass is a constant in the derivative when the mode
+            # is nearly empty; the masses carved from it keep the mode's own
+            # mass derivative through the share of its particles they carry.
+            return jnp.where(sufficient, _ad.apportion(native, mass, count, total, HOLD_AERNL), native)
+
+        updated_mass = jnp.where(active, carve((new + intra) * average, new + intra),
+                                 mass if mode == 0 else sulfate[..., mode])
         updated_number = jnp.where(active, new, total if mode == 0 else number[..., mode])
         sulfate = sulfate.at[..., mode].set(jnp.where(sufficient, updated_mass, sulfate[..., mode]))
         number = number.at[..., mode].set(jnp.where(sufficient, updated_number, number[..., mode]))
         if mode == 0:
             for target in range(1, 4):
-                transfer = fraction1[..., target - 1] * inter * average
-                transfer += fraction1[..., target + 2] * inter * average
+                transfer = carve(fraction1[..., target - 1] * inter * average, fraction1[..., target - 1] * inter)
+                transfer += carve(fraction1[..., target + 2] * inter * average, fraction1[..., target + 2] * inter)
                 sulfate_delta = sulfate_delta.at[..., target].set(jnp.where(active, transfer, sulfate_delta[..., target]))
         elif mode == 1:
             for target in (2, 3):
-                transfer = fraction2[..., target - 1] * inter * average
-                transfer2 = fraction2[..., target + 2] * inter * average
+                transfer = carve(fraction2[..., target - 1] * inter * average, fraction2[..., target - 1] * inter)
+                transfer2 = carve(fraction2[..., target + 2] * inter * average, fraction2[..., target + 2] * inter)
                 value = sulfate_delta[..., target] + transfer
                 value = value + transfer2
                 sulfate_delta = sulfate_delta.at[..., target].set(jnp.where(active, value, sulfate_delta[..., target]))
-            value = sulfate_delta[..., 1] + fraction2[..., 3] * inter * average
+            value = sulfate_delta[..., 1] + carve(fraction2[..., 3] * inter * average, fraction2[..., 3] * inter)
             sulfate_delta = sulfate_delta.at[..., 1].set(jnp.where(active, value, sulfate_delta[..., 1]))
     sulfate = sulfate.at[..., 1:4].add(sulfate_delta[..., 1:4])
     return sulfate, number, sulfate_delta
@@ -465,6 +473,18 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
     invariant. The factored form keeps float32 ``value_and_grad`` about 9%
     faster on an A100 than the fraction (see ``_age_soa``).
 
+    Extensive masses are rebuilt as ``particles * mean mass`` (survivors,
+    losses, the partition of a loss, aged particles). The mean of a nearly
+    empty mode is a constant in the derivative, so such a product is
+    differentiated by :func:`_ad.apportion`: the share of the mode's particles
+    it carries times the mode's own mass derivative, plus the product rule's
+    redistribution of the counts. A set of products whose counts sum to the
+    mode's number then has derivatives that sum to the mode's mass derivative,
+    above and below the hold, so every species is conserved in the
+    tangent-linear step as it is in the forward one. Where ``mean_mass18`` is
+    an independent input (``consistent_mean_mass`` False) the product keeps
+    its plain derivative: the mean then carries its caller's own.
+
     Statement order is deliberate: a reordering that is exact in the forward
     pass (shared helpers, loops over modes) made XLA fuse the backward pass
     worse (float32 ``value_and_grad`` +17% on an A100). Re-benchmark the
@@ -480,6 +500,23 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
     number = list(number7)
     delta = list(mass_delta18)
     crtcst0, crtcst1, crtcst2 = _coat_soa(radius7[4], radius7[5], radius7[6], so4_coating_threshold)
+
+    def carve_so4(native, numerator, count, particles, sufficient):
+        # ``native`` = count * (numerator / particles) with the sulfate mean of
+        # a mode, ``numerator`` and ``particles`` being the sums that formed it.
+        return jnp.where(sufficient, _ad.apportion(native, numerator, count, particles, HOLD_AERNL), native)
+
+    def carve(native, jn, count, scale=1.0):
+        # ``native`` = count * mean_mass18[jn] * scale, where mean_mass18[jn] is
+        # ``_average_pttn_soa`` of the state this function receives (its unit
+        # factor goes with the numerator); inactive means are constants.
+        if not consistent_mean_mass:
+            return native
+        mass_j, particles = mass18[jn], number7[COMPONENT_MODE[jn]]
+        unit = FAC_MOLEC if COMPONENT_SPECIES[jn] == 0 else FAC_UG
+        mean_active = (particles > CMIN_AERNL) & (mass_j > CMIN_AERML)
+        return jnp.where(mean_active, _ad.apportion(native, mass_j, count, particles, HOLD_MEAN_AERNL, unit * scale),
+                         native)
 
     if coagulation:
         # --- Coagulation coefficients (m7_dnum, mo_ham_m7.F90:2628-2769): ----
@@ -532,13 +569,20 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         zansq4 = jnp.where(gate4, intra4, 0.0)
         zaernt4 = jnp.where(gate4, new4, number4)
         ki_factor = zaernt4 + zansq4  # pbfract5[0] is structurally zero
-        mass[IBCKI] = jnp.where(gate4, ki_factor * mean_mass18[IBCKI] * 1e12, mass[IBCKI])
-        mass[IOCKI] = jnp.where(gate4, ki_factor * mean_mass18[IOCKI] * 1e12, mass[IOCKI])
+        mass[IBCKI] = jnp.where(gate4, carve(ki_factor * mean_mass18[IBCKI] * 1e12, IBCKI, ki_factor, 1e12),
+                                mass[IBCKI])
+        mass[IOCKI] = jnp.where(gate4, carve(ki_factor * mean_mass18[IOCKI] * 1e12, IOCKI, ki_factor, 1e12),
+                                mass[IOCKI])
         number[_KI] = jnp.where(gate4, zaernt4, number[_KI])
-        delta[IBCKS] = jnp.where(gate4, pbf5_1 * zanli4 * mean_mass18[IBCKI] * 1e12, delta[IBCKS])
-        delta[IOCKS] = jnp.where(gate4, pbf5_1 * zanli4 * mean_mass18[IOCKI] * 1e12, delta[IOCKS])
-        delta[IBCAS] = jnp.where(gate4, pbf5_2 * zanli4 * mean_mass18[IBCKI] * 1e12, delta[IBCAS])
-        delta[IOCAS] = jnp.where(gate4, pbf5_2 * zanli4 * mean_mass18[IOCKI] * 1e12, delta[IOCAS])
+        ki_to_ks, ki_to_as = pbf5_1 * zanli4, pbf5_2 * zanli4
+        delta[IBCKS] = jnp.where(gate4, carve(ki_to_ks * mean_mass18[IBCKI] * 1e12, IBCKI, ki_to_ks, 1e12),
+                                 delta[IBCKS])
+        delta[IOCKS] = jnp.where(gate4, carve(ki_to_ks * mean_mass18[IOCKI] * 1e12, IOCKI, ki_to_ks, 1e12),
+                                 delta[IOCKS])
+        delta[IBCAS] = jnp.where(gate4, carve(ki_to_as * mean_mass18[IBCKI] * 1e12, IBCKI, ki_to_as, 1e12),
+                                 delta[IBCAS])
+        delta[IOCAS] = jnp.where(gate4, carve(ki_to_as * mean_mass18[IOCKI] * 1e12, IOCKI, ki_to_as, 1e12),
+                                 delta[IOCAS])
 
         # --- Section 2: soluble modes NS, KS, AS (CS has a=b=formed=0). -----
         zansum0 = number[0] + nucleated_number
@@ -622,47 +666,65 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         zansq0 = jnp.where(mix_gate, zansq0 - ztloss, zansq0)
 
         # --- 2.3: write surviving sulfate/number/BC/OC back for NS, KS, AS. -
-        so4_0 = jnp.where(gate0, (zaernt0 + zansq0) * za4av0, za4sum0)
+        surv0 = zaernt0 + zansq0
+        so4_0 = jnp.where(gate0, carve_so4(surv0 * za4av0, za4sum0, surv0, zansum0, suff0), za4sum0)
         num_0 = jnp.where(gate0, zaernt0, zansum0)
         mass[0] = jnp.where(suff0, so4_0, mass[0])
         number[0] = jnp.where(suff0, num_0, number[0])
 
         surv1 = zaernt1 + zansq1
-        mass[1] = jnp.where(gate1, surv1 * za4av1, mass[1])
+        mass[1] = jnp.where(gate1, carve_so4(surv1 * za4av1, za4sum1, surv1, zansum1, suff1), mass[1])
         number[1] = jnp.where(gate1, zaernt1, number[1])
         surv1_ug = surv1 * 1e12
-        mass[IBCKS] = jnp.where(gate1, surv1_ug * mean_mass18[IBCKS], mass[IBCKS])
-        mass[IOCKS] = jnp.where(gate1, surv1_ug * mean_mass18[IOCKS], mass[IOCKS])
+        mass[IBCKS] = jnp.where(gate1, carve(surv1_ug * mean_mass18[IBCKS], IBCKS, surv1, 1e12), mass[IBCKS])
+        mass[IOCKS] = jnp.where(gate1, carve(surv1_ug * mean_mass18[IOCKS], IOCKS, surv1, 1e12), mass[IOCKS])
 
         surv2 = zaernt2 + zansq2
-        mass[2] = jnp.where(gate2, surv2 * za4av2, mass[2])
+        mass[2] = jnp.where(gate2, carve_so4(surv2 * za4av2, za4sum2, surv2, zansum2, suff2), mass[2])
         number[2] = jnp.where(gate2, zaernt2, number[2])
         surv2_ug = surv2 * 1e12
-        mass[IBCAS] = jnp.where(gate2, surv2_ug * mean_mass18[IBCAS], mass[IBCAS])
-        mass[IOCAS] = jnp.where(gate2, surv2_ug * mean_mass18[IOCAS], mass[IOCAS])
+        mass[IBCAS] = jnp.where(gate2, carve(surv2_ug * mean_mass18[IBCAS], IBCAS, surv2, 1e12), mass[IBCAS])
+        mass[IOCAS] = jnp.where(gate2, carve(surv2_ug * mean_mass18[IOCAS], IOCAS, surv2, 1e12), mass[IOCAS])
 
         # --- 2.4: distribute inter-modal transfers (m7_delcoa:4494-4647).
         # Mode NS's targets overwrite (nothing else has written them yet); mode
         # KS's targets add on top, matching the native "=" then "+=" order. --
-        ns_ks = pbf1[0] * zanli0 * za4av0 + pbf1[3] * zanli0 * za4av0
-        ns_as = pbf1[1] * zanli0 * za4av0 + pbf1[4] * zanli0 * za4av0
-        ns_cs = pbf1[2] * zanli0 * za4av0 + pbf1[5] * zanli0 * za4av0
+        def ns_transfer(first, second):
+            return (carve_so4(pbf1[first] * zanli0 * za4av0, za4sum0, pbf1[first] * zanli0, zansum0, suff0)
+                    + carve_so4(pbf1[second] * zanli0 * za4av0, za4sum0, pbf1[second] * zanli0, zansum0, suff0))
+
+        ns_ks = ns_transfer(0, 3)
+        ns_as = ns_transfer(1, 4)
+        ns_cs = ns_transfer(2, 5)
         delta[ISO4KS] = jnp.where(gate0, ns_ks, delta[ISO4KS])
         delta[ISO4AS] = jnp.where(gate0, ns_as, delta[ISO4AS])
         delta[ISO4CS] = jnp.where(gate0, ns_cs, delta[ISO4CS])
 
         zbcmass = mean_mass18[IBCKS] * zanli1 * 1e12
         zocmass = mean_mass18[IOCKS] * zanli1 * 1e12
-        delta[ISO4AS] = delta[ISO4AS] + jnp.where(gate1, pbf2_1 * zanli1 * za4av1 + pbf2_4 * zanli1 * za4av1, 0.0)
-        delta[IBCAS] = delta[IBCAS] + jnp.where(gate1, pbf2_1 * zbcmass + pbf2_4 * zbcmass, 0.0)
-        delta[IOCAS] = delta[IOCAS] + jnp.where(gate1, pbf2_1 * zocmass + pbf2_4 * zocmass, 0.0)
-        delta[ISO4CS] = delta[ISO4CS] + jnp.where(gate1, pbf2_2 * zanli1 * za4av1 + pbf2_5 * zanli1 * za4av1, 0.0)
-        delta[IBCCS] = delta[IBCCS] + jnp.where(gate1, pbf2_2 * zbcmass + pbf2_5 * zbcmass, 0.0)
-        delta[IOCCS] = delta[IOCCS] + jnp.where(gate1, pbf2_2 * zocmass + pbf2_5 * zocmass, 0.0)
+        ks_to_as, ks_to_cs = pbf2_1 * zanli1 + pbf2_4 * zanli1, pbf2_2 * zanli1 + pbf2_5 * zanli1
 
-        zso4_5 = zanli0 * pbf1[3] * za4av0 + insoluble_sulfate3[0]
-        zso4_6 = zanli0 * pbf1[4] * za4av0 + zanli1 * pbf2_4 * za4av1 + insoluble_sulfate3[1]
-        zso4_7 = zanli0 * pbf1[5] * za4av0 + zanli1 * pbf2_5 * za4av1 + insoluble_sulfate3[2]
+        def ks_so4(first, second, count):
+            return carve_so4(first * zanli1 * za4av1 + second * zanli1 * za4av1, za4sum1, count, zansum1, suff1)
+
+        delta[ISO4AS] = delta[ISO4AS] + jnp.where(gate1, ks_so4(pbf2_1, pbf2_4, ks_to_as), 0.0)
+        delta[IBCAS] = delta[IBCAS] + jnp.where(gate1, carve(pbf2_1 * zbcmass + pbf2_4 * zbcmass, IBCKS,
+                                                             ks_to_as, 1e12), 0.0)
+        delta[IOCAS] = delta[IOCAS] + jnp.where(gate1, carve(pbf2_1 * zocmass + pbf2_4 * zocmass, IOCKS,
+                                                             ks_to_as, 1e12), 0.0)
+        delta[ISO4CS] = delta[ISO4CS] + jnp.where(gate1, ks_so4(pbf2_2, pbf2_5, ks_to_cs), 0.0)
+        delta[IBCCS] = delta[IBCCS] + jnp.where(gate1, carve(pbf2_2 * zbcmass + pbf2_5 * zbcmass, IBCKS,
+                                                             ks_to_cs, 1e12), 0.0)
+        delta[IOCCS] = delta[IOCCS] + jnp.where(gate1, carve(pbf2_2 * zocmass + pbf2_5 * zocmass, IOCKS,
+                                                             ks_to_cs, 1e12), 0.0)
+
+        zso4_5 = carve_so4(zanli0 * pbf1[3] * za4av0, za4sum0, zanli0 * pbf1[3], zansum0, suff0) + insoluble_sulfate3[0]
+        zso4_6 = (carve_so4(zanli0 * pbf1[4] * za4av0, za4sum0, zanli0 * pbf1[4], zansum0, suff0)
+                  + carve_so4(zanli1 * pbf2_4 * za4av1, za4sum1, zanli1 * pbf2_4, zansum1, suff1)
+                  + insoluble_sulfate3[1])
+        zso4_7 = (carve_so4(zanli0 * pbf1[5] * za4av0, za4sum0, zanli0 * pbf1[5], zansum0, suff0)
+                  + carve_so4(zanli1 * pbf2_5 * za4av1, za4sum1, zanli1 * pbf2_5, zansum1, suff1)
+                  + insoluble_sulfate3[2])
         basis_5 = jnp.where(gate4, ki_factor, number[_KI])
     else:
         zansum0 = number[0] + nucleated_number
@@ -717,9 +779,9 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
         # Where pttn = 0 (mass below cmin_aerml) the native update subtracts
         # nothing, so neither form does.
         if not robust:
-            return mass[index] + (-zcrit * 1e12 * mean_mass18[index])
+            return mass[index] + carve(-zcrit * 1e12 * mean_mass18[index], index, -zcrit, 1e12)
         if consistent_mean_mass:
-            factored = (basis - zcrit) * mean_mass18[index] * 1e12
+            factored = carve((basis - zcrit) * mean_mass18[index] * 1e12, index, basis - zcrit, 1e12)
             return jnp.where(mean_mass18[index] > 0.0, factored, mass[index])
         active = (mean_mass18[index] > 0.0) & (basis > 0.0)
         surviving = _ad.div(basis - zcrit, jnp.where(active, basis, 1.0), hold=HOLD_AERNL)
@@ -728,16 +790,16 @@ def _dnum_all_soa(mass18, number7, temperature, pressure, radius7, density7,
     delta[ISO4KS] = delta[ISO4KS] + insoluble_sulfate3[0]
     mass[IBCKI] = _age_soa(IBCKI, basis_5, zcrit_5)
     mass[IOCKI] = _age_soa(IOCKI, basis_5, zcrit_5)
-    delta[IBCKS] = delta[IBCKS] + zcrit_5 * 1e12 * mean_mass18[IBCKI]
-    delta[IOCKS] = delta[IOCKS] + zcrit_5 * 1e12 * mean_mass18[IOCKI]
+    delta[IBCKS] = delta[IBCKS] + carve(zcrit_5 * 1e12 * mean_mass18[IBCKI], IBCKI, zcrit_5, 1e12)
+    delta[IOCKS] = delta[IOCKS] + carve(zcrit_5 * 1e12 * mean_mass18[IOCKI], IOCKI, zcrit_5, 1e12)
 
     delta[ISO4AS] = delta[ISO4AS] + insoluble_sulfate3[1]
     mass[IDUAI] = _age_soa(IDUAI, basis_6, zcrit_6)
-    delta[IDUAS] = delta[IDUAS] + zcrit_6 * 1e12 * mean_mass18[IDUAI]
+    delta[IDUAS] = delta[IDUAS] + carve(zcrit_6 * 1e12 * mean_mass18[IDUAI], IDUAI, zcrit_6, 1e12)
 
     delta[ISO4CS] = delta[ISO4CS] + insoluble_sulfate3[2]
     mass[IDUCI] = _age_soa(IDUCI, basis_7, zcrit_7)
-    delta[IDUCS] = delta[IDUCS] + zcrit_7 * 1e12 * mean_mass18[IDUCI]
+    delta[IDUCS] = delta[IDUCS] + carve(zcrit_7 * 1e12 * mean_mass18[IDUCI], IDUCI, zcrit_7, 1e12)
 
     # --- Section 4: final aggregation (mo_ham_m7.F90:4674-4702). ------------
     for jn in range(18):
